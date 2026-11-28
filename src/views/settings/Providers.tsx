@@ -37,8 +37,9 @@ const GROQ_STT: Recommendation[] = [
   { id: "whisper-large-v3", note: "Slower, slightly more accurate" },
 ];
 const GROQ_POLISH: Recommendation[] = [
-  { id: "llama-3.3-70b-versatile", note: "Default, best quality on the free tier" },
-  { id: "llama-3.1-8b-instant", note: "Fastest, simpler cleanups" },
+  { id: "qwen/qwen3.8-27b", note: "Default, best cleanup on the free tier" },
+  { id: "openai/gpt-oss-120b", note: "Alternative, slower" },
+  { id: "openai/gpt-oss-20b", note: "Alternative, misses more capitals" },
 ];
 
 const LOCAL_HELP = "Works with LM Studio, Ollama, whisper.cpp server, LocalAI, any OpenAI-compatible API.";

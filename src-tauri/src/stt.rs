@@ -45,12 +45,26 @@ const PROMPT_MAX_CHARS: usize = 600;
 /// How much of the previous transcript is carried over as context.
 const CONTEXT_MAX_CHARS: usize = 200;
 
+/// Below this much audio the vocabulary sentence stays out of the prompt.
+/// Measured on Groq turbo with Remo's real prompt: on 1.6 to 8 s clips it made
+/// Whisper drop or swap words ("bei jedem Projekt, was ich mache, ich will das
+/// immer" came back as "Ich will das immer."), at 12 s it changed nothing.
+const PROMPT_MIN_AUDIO_SECS: f32 = 10.0;
+
+/// Length of one of our 16 kHz mono 16 bit WAVs.
+fn wav_seconds(wav: &[u8]) -> f32 {
+    wav.len().saturating_sub(44) as f32 / (16_000.0 * 2.0)
+}
+
 /// Dictionary words, trimmed, without blanks and duplicates, in their order.
+/// An entry without a single letter or digit (a "." that maps a watermark away)
+/// is a replacement rule, not a word: in the prompt Whisper copied it and
+/// answered short clips with a bare ".".
 fn clean_vocabulary(vocabulary: &[String]) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     for word in vocabulary {
         let word = word.trim();
-        if word.is_empty() || out.iter().any(|w| w.eq_ignore_ascii_case(word)) {
+        if !word.chars().any(char::is_alphanumeric) || out.iter().any(|w| w.eq_ignore_ascii_case(word)) {
             continue;
         }
         out.push(word);
@@ -98,7 +112,14 @@ fn context_tail(context: Option<&str>) -> String {
 const PROMPT_OPENING_DE: &str = "Hallo, heute geht es um ";
 const PROMPT_OPENING_EN: &str = "Hello, today we talk about ";
 
+#[cfg(test)]
 fn whisper_prompt(language: Option<&str>, vocabulary: &[String], context: Option<&str>) -> String {
+    prompt_parts(language, vocabulary, context).0
+}
+
+/// The whole prompt plus its vocabulary sentence alone (empty without
+/// vocabulary), so the echo check knows exactly what Whisper might repeat.
+fn prompt_parts(language: Option<&str>, vocabulary: &[String], context: Option<&str>) -> (String, String) {
     let german = language.map(|l| l.trim().to_ascii_lowercase().starts_with("de")).unwrap_or(false);
     let (opening, last_joiner) = if german {
         (PROMPT_OPENING_DE, " und ")
@@ -131,10 +152,21 @@ fn whisper_prompt(language: Option<&str>, vocabulary: &[String], context: Option
         sentence.push_str(last);
         sentence.push('.');
     }
-    match (sentence.is_empty(), context.is_empty()) {
-        (_, true) => sentence,
+    let full = match (sentence.is_empty(), context.is_empty()) {
+        (_, true) => sentence.clone(),
         (true, false) => context,
         (false, false) => format!("{sentence} {context}"),
+    };
+    (full, sentence)
+}
+
+/// The vocabulary that goes into a Whisper prompt for this audio: none for
+/// short clips (see PROMPT_MIN_AUDIO_SECS).
+fn prompt_vocabulary<'a>(req: &SttRequest<'a>) -> &'a [String] {
+    if wav_seconds(req.wav) >= PROMPT_MIN_AUDIO_SECS {
+        req.vocabulary
+    } else {
+        &[]
     }
 }
 
@@ -193,6 +225,66 @@ pub fn transcribe_with_context(
     req: SttRequest,
     context: Option<&str>,
 ) -> Result<String, String> {
+    let text = transcribe_once(providers, &req, context)?;
+    if req.partial {
+        return Ok(text);
+    }
+    let foreign = foreign_letters(&text);
+    if foreign == 0 {
+        return Ok(text);
+    }
+    // Groq answered short, mumbled German with Icelandic about once in 160
+    // dictations although `language=de` was sent ("Öfni mér þín link." for
+    // "Öffne mir den Link"). One more try without prompt and context, on Groq
+    // with the full large-v3 model, and the cleaner answer wins.
+    let mut retry_providers = providers.clone();
+    if retry_providers.groq_model.trim() != GROQ_RETRY_MODEL {
+        retry_providers.groq_model = GROQ_RETRY_MODEL.to_string();
+    }
+    log::warn!(
+        "transcript has {foreign} letters that are neither German nor English (language {:?}, provider {}), retrying",
+        req.language,
+        providers.stt_provider
+    );
+    let retry_req = SttRequest { wav: req.wav, language: req.language, vocabulary: &[], partial: false };
+    match transcribe_once(&retry_providers, &retry_req, None) {
+        Ok(retry) => {
+            let left = foreign_letters(&retry);
+            if left < foreign && !retry.trim().is_empty() {
+                log::info!("the retry came back with {left} foreign letters, using it");
+                Ok(retry)
+            } else {
+                log::warn!("the retry did not help ({left} foreign letters), keeping the first transcript");
+                Ok(text)
+            }
+        }
+        Err(error) => {
+            log::warn!("the retry failed ({error}), keeping the first transcript");
+            Ok(text)
+        }
+    }
+}
+
+/// Groq model for the retry of a transcript in the wrong language.
+const GROQ_RETRY_MODEL: &str = "whisper-large-v3";
+
+/// Letters a German or English dictation never contains: Nordic and Icelandic
+/// (also the acute vowels), Turkish, Polish, Czech and other Latin extras, plus
+/// any letter outside the Latin script. A count above zero means the
+/// transcriber slipped into another language. Checked against Remo's 3965
+/// dictations: 21 flagged, all Icelandic gibberish, no false alarm (é, è, à, ç
+/// and ñ stay allowed for loanwords like Café).
+pub fn foreign_letters(text: &str) -> usize {
+    const FOREIGN_LATIN: &str = "þÞðÐæÆøØåÅáÁíÍóÓúÚýÝğĞşŞıİłŁőŐűŰřŘěĚůŮąĄęĘćĆńŃśŚźŹżŻțȚșȘăĂ";
+    text.chars()
+        .filter(|&c| {
+            c.is_alphabetic() && (FOREIGN_LATIN.contains(c) || !matches!(c, '\u{0}'..='\u{024F}' | '\u{1E00}'..='\u{1EFF}'))
+        })
+        .count()
+}
+
+/// One transcription without the wrong-language check.
+fn transcribe_once(providers: &Providers, req: &SttRequest, context: Option<&str>) -> Result<String, String> {
     if req.wav.len() < 1024 {
         return Ok(String::new());
     }
@@ -204,7 +296,7 @@ pub fn transcribe_with_context(
             GROQ_BASE,
             &providers.groq_api_key,
             &providers.groq_model,
-            &req,
+            req,
             context,
             "Groq",
         ) {
@@ -212,25 +304,25 @@ pub fn transcribe_with_context(
             // fall back to OpenRouter for this request instead of losing the dictation.
             Err(message) if message.contains("rate limited") && !providers.openrouter_api_key.trim().is_empty() => {
                 log::warn!("groq rate limited, falling back to openrouter for this request");
-                transcribe_openrouter(providers, &req, context)
+                transcribe_openrouter(providers, req, context)
             }
             other => other,
         },
         "custom" => {
             if providers.custom_stt_api == "whisper_cpp" {
-                transcribe_whisper_cpp(&providers.custom_stt_base_url, &req, context)
+                transcribe_whisper_cpp(&providers.custom_stt_base_url, req, context)
             } else {
                 transcribe_openai_compatible(
                     &providers.custom_stt_base_url,
                     &providers.custom_stt_api_key,
                     &providers.custom_stt_model,
-                    &req,
+                    req,
                     context,
                     "Your server",
                 )
             }
         }
-        _ => transcribe_openrouter(providers, &req, context),
+        _ => transcribe_openrouter(providers, req, context),
     }
 }
 
@@ -269,7 +361,7 @@ fn transcribe_openai_compatible(
     label: &str,
 ) -> Result<String, String> {
     let boundary = format!("----spechy{}", crate::model::now_ms());
-    let prompt = whisper_prompt(req.language, req.vocabulary, context);
+    let (prompt, sentence) = prompt_parts(req.language, prompt_vocabulary(req), context);
     let model = model.trim();
     let mut fields: Vec<(&str, &str)> = vec![
         ("model", model),
@@ -296,22 +388,22 @@ fn transcribe_openai_compatible(
         Err(e) => return Err(map_error(label, e)),
     };
     let text = json.get("text").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
-    Ok(strip_prompt_echo(&text, &prompt))
+    Ok(strip_prompt_echo(&text, &sentence))
 }
 
 /// On noise without speech Whisper often answers with its own prompt, word for word
 /// (measured with Groq: four seconds of noise came back as "Hallo, heute geht es um
 /// Spechy, Hermes und Claude."). Such an echo is removed; Groq reports no usable
 /// no-speech probability for it, so the text itself is the only signal.
-fn strip_prompt_echo(text: &str, prompt: &str) -> String {
+/// `sentence` is the vocabulary sentence of the prompt alone: the context tail after
+/// it is real earlier speech and may legitimately repeat. Without vocabulary
+/// nothing is stripped.
+fn strip_prompt_echo(text: &str, sentence: &str) -> String {
     let mut out = text.to_string();
-    // The vocabulary sentence ends at its first period; the context tail after it is
-    // real earlier speech and may legitimately repeat.
-    // Without vocabulary the prompt is only that context, and nothing is stripped.
-    if !(prompt.starts_with(PROMPT_OPENING_DE) || prompt.starts_with(PROMPT_OPENING_EN)) {
+    let sentence = sentence.trim();
+    if sentence.is_empty() {
         return out;
     }
-    let sentence = prompt.split_inclusive('.').next().unwrap_or_default().trim();
     let lower_sentence = sentence.to_lowercase();
     let lower = out.to_lowercase();
     // Byte offsets of the lowercase copy match the original only while lowercasing
@@ -332,7 +424,7 @@ fn strip_prompt_echo(text: &str, prompt: &str) -> String {
 fn transcribe_whisper_cpp(base_url: &str, req: &SttRequest, context: Option<&str>) -> Result<String, String> {
     let label = "Your server";
     let boundary = format!("----spechy{}", crate::model::now_ms());
-    let prompt = whisper_prompt(req.language, req.vocabulary, context);
+    let (prompt, sentence) = prompt_parts(req.language, prompt_vocabulary(req), context);
     let mut fields: Vec<(&str, &str)> = vec![("response_format", "json"), ("temperature", "0")];
     if let Some(language) = req.language {
         fields.push(("language", language));
@@ -351,7 +443,7 @@ fn transcribe_whisper_cpp(base_url: &str, req: &SttRequest, context: Option<&str
         Err(e) => return Err(map_error(label, e)),
     };
     let text = json.get("text").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
-    Ok(strip_prompt_echo(&text, &prompt))
+    Ok(strip_prompt_echo(&text, &sentence))
 }
 
 // ---------- OpenRouter ----------
@@ -658,15 +750,58 @@ mod tests {
 
     #[test]
     fn an_echo_of_the_prompt_is_removed() {
-        let prompt = whisper_prompt(Some("de"), &words(&["Spechy", "Hermes", "Claude"]), Some("Davor gesagt."));
+        let (_, sentence) = prompt_parts(Some("de"), &words(&["Spechy", "Hermes", "Claude"]), Some("Davor gesagt."));
         // Measured with Groq: noise alone came back as the vocabulary sentence.
-        assert_eq!(strip_prompt_echo("Hallo, heute geht es um Spechy, Hermes und Claude.", &prompt), "");
-        assert_eq!(strip_prompt_echo("Das passt so. hallo, heute geht es um spechy, hermes und claude.", &prompt), "Das passt so.");
+        assert_eq!(strip_prompt_echo("Hallo, heute geht es um Spechy, Hermes und Claude.", &sentence), "");
+        assert_eq!(strip_prompt_echo("Das passt so. hallo, heute geht es um spechy, hermes und claude.", &sentence), "Das passt so.");
         // Real speech that only starts the same way stays.
-        assert_eq!(strip_prompt_echo("Hallo, heute geht es um das Meeting.", &prompt), "Hallo, heute geht es um das Meeting.");
+        assert_eq!(strip_prompt_echo("Hallo, heute geht es um das Meeting.", &sentence), "Hallo, heute geht es um das Meeting.");
         // Without vocabulary the prompt is only earlier speech: nothing is stripped.
-        let context_only = whisper_prompt(Some("de"), &[], Some("Davor gesagt."));
-        assert_eq!(strip_prompt_echo("Davor gesagt. Weiter.", &context_only), "Davor gesagt. Weiter.");
+        let (_, none) = prompt_parts(Some("de"), &[], Some("Davor gesagt."));
+        assert_eq!(strip_prompt_echo("Davor gesagt. Weiter.", &none), "Davor gesagt. Weiter.");
+    }
+
+    #[test]
+    fn an_echo_is_found_even_with_a_dotted_word_in_the_vocabulary() {
+        // The old check cut the sentence at its first period, inside "Node.js".
+        let (_, sentence) = prompt_parts(Some("de"), &words(&["Node.js", "Spechy"]), None);
+        assert_eq!(strip_prompt_echo("Hallo, heute geht es um Node.js und Spechy.", &sentence), "");
+    }
+
+    #[test]
+    fn vocabulary_without_letters_stays_out_of_the_prompt() {
+        // Remo's dictionary maps a watermark to "."; in the prompt Whisper
+        // answered short clips with a bare ".".
+        let prompt = whisper_prompt(Some("de"), &words(&["zeron", ".", "-", "hoot"]), None);
+        assert_eq!(prompt, "Hallo, heute geht es um zeron und hoot.");
+    }
+
+    #[test]
+    fn short_audio_gets_no_vocabulary_prompt() {
+        let vocabulary = words(&["Spechy"]);
+        let short = vec![0u8; 44 + 32_000 * 3];
+        let long = vec![0u8; 44 + 32_000 * 11];
+        let short_req = SttRequest { wav: &short, language: Some("de"), vocabulary: &vocabulary, partial: false };
+        let long_req = SttRequest { wav: &long, language: Some("de"), vocabulary: &vocabulary, partial: false };
+        assert!(prompt_vocabulary(&short_req).is_empty());
+        assert_eq!(prompt_vocabulary(&long_req), vocabulary.as_slice());
+    }
+
+    #[test]
+    fn foreign_letters_catch_the_icelandic_slips_only() {
+        // Real transcripts from Remo's history.
+        for slip in ["Öfni mér þín link.", "Ja, innan tíasta.", "Þið tilði huffna of um kopp.", "Ok, ja, kanntu að sýkja?"] {
+            assert!(foreign_letters(slip) > 0, "{slip}");
+        }
+        for fine in [
+            "Öffne mir den Link, ich schicke die Datei später.",
+            "Das Café hat à la carte, Señor, und die Façade ist neu.",
+            "Check the build again, it's fine.",
+            "Größe, Straße, Übung, Äpfel",
+        ] {
+            assert_eq!(foreign_letters(fine), 0, "{fine}");
+        }
+        assert!(foreign_letters("Привет") > 0);
     }
 
     #[test]

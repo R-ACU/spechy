@@ -156,7 +156,7 @@ impl Default for Providers {
             polish_model: "google/gemini-2.5-flash-lite".into(),
             polish_enabled: true,
             polish_provider: "openrouter".into(),
-            groq_polish_model: "llama-3.3-70b-versatile".into(),
+            groq_polish_model: "qwen/qwen3.8-27b".into(),
             custom_stt_base_url: String::new(),
             custom_stt_api: "openai".into(),
             custom_stt_api_key: String::new(),

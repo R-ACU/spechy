@@ -177,24 +177,34 @@ export default function Home() {
 
   useEffect(() => { loadStats(); }, [loadStats]);
 
+  // Listening is async: a cleanup that runs before it resolved must unlisten
+  // once it does (`dead`), or a second listener stays and every new entry
+  // shows twice (React mounts each view twice in dev).
   useEffect(() => {
     let un: (() => void) | undefined;
+    let dead = false;
+    const seen = new Set<string>();
     events.onHistoryAdded((e) => {
-      setEntries((prev) => [e, ...prev]);
+      if (seen.has(e.id)) return;
+      seen.add(e.id);
+      setEntries((prev) => (prev.some((x) => x.id === e.id) ? prev : [e, ...prev]));
       setTotal((n) => n + 1);
       loadStats();
-    }).then((f) => { un = f; }).catch(() => {});
-    return () => un?.();
+    }).then((f) => { if (dead) f(); else un = f; }).catch(() => {});
+    return () => { dead = true; un?.(); };
   }, [loadStats]);
 
   useEffect(() => {
     void safe(() => api.listFailedDictations(), MOCK ? mockFailed : []).then(setFailed);
     let unFailed: (() => void) | undefined;
     let unState: (() => void) | undefined;
-    events.onFailedChanged((list) => { setFailed(list); setRetrying(null); }).then((f) => { unFailed = f; }).catch(() => {});
+    let dead = false;
+    events.onFailedChanged((list) => { setFailed(list); setRetrying(null); })
+      .then((f) => { if (dead) f(); else unFailed = f; }).catch(() => {});
     // A retry that ends without touching the list (cancelled) must not stay busy.
-    events.onState((s) => { if (s.phase === "idle") setRetrying(null); }).then((f) => { unState = f; }).catch(() => {});
-    return () => { unFailed?.(); unState?.(); };
+    events.onState((s) => { if (s.phase === "idle") setRetrying(null); })
+      .then((f) => { if (dead) f(); else unState = f; }).catch(() => {});
+    return () => { dead = true; unFailed?.(); unState?.(); };
   }, []);
 
   const retry = (id: string) => {
@@ -210,28 +220,37 @@ export default function Home() {
     api.discardFailedDictation(id).catch(() => toast({ kind: "error", message: "Could not discard the recording" }));
   };
 
-  const hasMore = entries.length < total;
+  // One row per id, newest first, whatever order the events arrived in:
+  // a duplicate id would make React mix up rows and their buttons.
+  const list = useMemo(() => {
+    const seen = new Set<string>();
+    return entries
+      .filter((e) => (seen.has(e.id) ? false : (seen.add(e.id), true)))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }, [entries]);
+
+  const hasMore = list.length < total;
 
   useEffect(() => {
     const el = sentinel.current;
     if (!el || !hasMore || loading) return;
     const io = new IntersectionObserver((es) => {
-      if (es[0]?.isIntersecting) void load(entries.length, query);
+      if (es[0]?.isIntersecting) void load(list.length, query);
     }, { rootMargin: "200px" });
     io.observe(el);
     return () => io.disconnect();
-  }, [hasMore, loading, entries.length, query, load]);
+  }, [hasMore, loading, list.length, query, load]);
 
   const groups = useMemo(() => {
     const out: { label: string; rows: HistoryEntry[] }[] = [];
-    for (const e of entries) {
+    for (const e of list) {
       const label = dayLabel(e.createdAt, lang);
       const last = out[out.length - 1];
       if (last && last.label === label) last.rows.push(e);
       else out.push({ label, rows: [e] });
     }
     return out;
-  }, [entries, lang]);
+  }, [list, lang]);
 
   const onChange = (e: HistoryEntry) => { setEntries((prev) => prev.map((x) => (x.id === e.id ? e : x))); loadStats(); };
   const onDelete = (id: string) => { setEntries((prev) => prev.filter((x) => x.id !== id)); setTotal((n) => Math.max(0, n - 1)); loadStats(); };
@@ -272,7 +291,7 @@ export default function Home() {
               </div>
             </section>
           )}
-          {entries.length === 0 && failed.length === 0 && !loading && (
+          {list.length === 0 && failed.length === 0 && !loading && (
             <div className="empty-state">
               <p className="empty-lead">Hold <Hotkey chord={settings.hotkeys.pushToTalk} /> and speak.</p>
               <p className="faint">Your dictations show up here.</p>
@@ -291,7 +310,7 @@ export default function Home() {
           <div ref={sentinel} />
           {hasMore && (
             <div className="load-more">
-              <Button variant="secondary" onClick={() => void load(entries.length, query)} disabled={loading}>
+              <Button variant="secondary" onClick={() => void load(list.length, query)} disabled={loading}>
                 {loading ? "Loading" : "Load more"}
               </Button>
             </div>

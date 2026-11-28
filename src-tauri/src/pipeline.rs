@@ -15,8 +15,17 @@ use crate::model::{
     new_id, now_ms, DictationMode, DictationState, FailedDictation, HistoryEntry, Phase, Toast, EV_HISTORY_ADDED,
     EV_STATE, EV_TOAST,
 };
-use crate::pill::PillState;
+use crate::pill::{DoneTag, PillMode, PillState};
 use crate::sound::SoundKind;
+
+/// What the pill's tag says while recording in this mode.
+fn pill_mode(mode: DictationMode) -> PillMode {
+    match mode {
+        DictationMode::Command => PillMode::Command,
+        DictationMode::Prompt => PillMode::Forge,
+        DictationMode::PushToTalk | DictationMode::HandsFree => PillMode::Dictate,
+    }
+}
 
 /// Parts whose speech share falls below this are suspicious: mostly-silent
 /// audio is where Whisper invents watermarks (bare links, subtitle credits).
@@ -192,6 +201,15 @@ fn lock() -> std::sync::MutexGuard<'static, PipelineState> {
     match state_cell().lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// `lock` without waiting: `None` while another thread holds the state.
+fn try_lock() -> Option<std::sync::MutexGuard<'static, PipelineState>> {
+    match state_cell().try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 
@@ -439,7 +457,7 @@ fn report_start_failure(message: &str) {
         std::thread::spawn(move || {
             std::thread::sleep(ERROR_HOLD);
             if GENERATION.load(Ordering::SeqCst) == generation && matches!(state().phase, Phase::Idle | Phase::Error) {
-                crate::pill::set_state(PillState::Done);
+                crate::pill::set_state(PillState::Done { tag: None });
             }
         });
     }
@@ -478,8 +496,11 @@ fn start_inner(mode: DictationMode) -> Result<(), String> {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
 
     let recorder = Recorder::start(&settings.microphone, move |level| {
+        // This runs inside the audio callback: waiting for the pipeline lock
+        // (held while the live loop or a segment cut encodes WAV) made the
+        // driver drop audio mid-dictation. A skipped meter frame is invisible.
         let snapshot = {
-            let mut s = lock();
+            let Some(mut s) = try_lock() else { return };
             if s.generation != generation || !matches!(s.public.phase, Phase::Recording) {
                 return;
             }
@@ -489,6 +510,7 @@ fn start_inner(mode: DictationMode) -> Result<(), String> {
         crate::pill::set_state(PillState::Recording {
             level: snapshot.level,
             live_text: snapshot.live_text.clone(),
+            mode: pill_mode(snapshot.mode),
         });
     })?;
 
@@ -519,7 +541,7 @@ fn start_inner(mode: DictationMode) -> Result<(), String> {
     crate::hotkey::set_hands_free_running(mode == DictationMode::HandsFree);
     sound(SoundKind::Start);
     crate::ducking::mute();
-    crate::pill::set_state(PillState::Recording { level: 0.0, live_text: String::new() });
+    crate::pill::set_state(PillState::Recording { level: 0.0, live_text: String::new(), mode: pill_mode(mode) });
     emit_state(&state());
 
     if settings.live_transcript && mode != DictationMode::Command {
@@ -601,6 +623,7 @@ fn spawn_partial_loop(generation: u64) {
         crate::pill::set_state(PillState::Recording {
             level: snapshot.level,
             live_text: snapshot.live_text.clone(),
+            mode: pill_mode(snapshot.mode),
         });
         emit_state(&snapshot);
     });
@@ -718,6 +741,15 @@ fn transcribe_parts(
 
 // ---------- Silence hallucination filter ----------
 
+/// Endings of file names Remo dictates ("öffne die main.rs"): such a token is a
+/// file, not a hallucinated domain, even where the ending is also a TLD.
+const FILE_EXTENSIONS: &[&str] = &[
+    "md", "rs", "js", "ts", "tsx", "jsx", "mjs", "json", "html", "css", "py", "toml", "yaml", "yml", "txt",
+    "sh", "ps1", "lock", "csv", "pdf", "png", "jpg", "jpeg", "svg", "gif", "webp", "mp3", "mp4", "wav", "sql",
+    "xml", "exe", "dll", "zip", "log", "env", "ini", "cfg", "bat", "lua", "go", "java", "kt", "swift", "cpp",
+    "hpp", "rb", "php", "vue", "svelte", "docx", "xlsx", "pptx",
+];
+
 /// The token looks like a link or a bare domain. Surrounding punctuation the
 /// transcriber may have glued on is ignored for the check.
 fn is_urlish(token: &str) -> bool {
@@ -730,6 +762,7 @@ fn is_urlish(token: &str) -> bool {
         return true;
     }
     match lower.rsplit_once('.') {
+        Some((_, tld)) if FILE_EXTENSIONS.contains(&tld) => false,
         Some((_, tld)) => {
             tld.len() >= 2
                 && tld.chars().all(|c| c.is_ascii_alphabetic())
@@ -741,10 +774,12 @@ fn is_urlish(token: &str) -> bool {
     }
 }
 
-/// Every token is link-shaped: the transcript is only a watermark.
+/// Every token is link-shaped: the transcript is only a watermark. (`next()`
+/// instead of `peek()` here once skipped the first token, so every one-word
+/// dictation counted as a link and vanished.)
 fn is_url_only(text: &str) -> bool {
-    let mut tokens = text.split_whitespace();
-    tokens.next().is_some() && tokens.all(is_urlish)
+    let mut tokens = text.split_whitespace().peekable();
+    tokens.peek().is_some() && tokens.all(is_urlish)
 }
 
 /// The stock phrases Whisper replays on quiet audio: sign-offs, subscribe
@@ -863,7 +898,7 @@ pub fn cancel() {
         let _ = r.stop();
     }
     crate::hotkey::set_active(false);
-    crate::pill::set_state(PillState::Done);
+    crate::pill::set_state(PillState::Done { tag: None });
     emit_state(&state());
 }
 
@@ -895,8 +930,8 @@ fn show_error(message: &str, retry_id: Option<String>, generation: u64) {
     }
     set_phase(Phase::Error, message);
     set_pill_retry(retry_id);
-    let pill_message = if retry { format!("Click to retry. {message}") } else { message.to_string() };
-    crate::pill::set_state(PillState::Error { message: pill_message, retry });
+    // A retryable error says "click to retry" on its tag and that the audio is kept.
+    crate::pill::set_state(PillState::Error { message: message.to_string(), retry });
     toast(
         "error",
         &if retry { format!("{message} The recording was kept, retry it from Home.") } else { message.to_string() },
@@ -908,7 +943,7 @@ fn show_error(message: &str, retry_id: Option<String>, generation: u64) {
         std::thread::sleep(if retry { RETRY_HOLD } else { ERROR_HOLD });
         if GENERATION.load(Ordering::SeqCst) == shown {
             set_pill_retry(None);
-            crate::pill::set_state(PillState::Done);
+            crate::pill::set_state(PillState::Done { tag: None });
         }
     });
     let snapshot = {
@@ -959,7 +994,7 @@ pub fn stop() {
     crate::hotkey::set_active(false);
     crate::ducking::restore();
     let Some(job) = job else {
-        crate::pill::set_state(PillState::Done);
+        crate::pill::set_state(PillState::Done { tag: None });
         emit_state(&state());
         return;
     };
@@ -972,16 +1007,29 @@ pub fn stop() {
     std::thread::spawn(move || {
         let stop_instant = Instant::now();
         let generation = job.generation;
-        let peak = job.recorder.peak_rms();
+        let live_peak = job.recorder.peak_rms();
         let (wav, duration_ms) = job.recorder.stop();
 
         if is_cancelled(generation) {
             return; // cancelled while we were stopping
         }
 
-        if peak < crate::audio::SILENCE_RMS && job.parts.is_empty() {
+        // Levels of the last (or only) chunk, for the silence check and the log:
+        // without them a quiet microphone cannot be told from a broken one.
+        let level = crate::audio::levels(&wav);
+        log::info!(
+            "dictation {generation} audio: {:.1} s, floor {:.4}, gate {:.4}, peak {:.4} (live {:.4}), speech {:.0} %",
+            duration_ms as f64 / 1000.0,
+            level.floor,
+            level.gate,
+            level.peak,
+            live_peak,
+            level.speech * 100.0
+        );
+
+        if !crate::audio::has_speech(&level) && job.parts.is_empty() {
             log::info!("dictation {generation} was silent, nothing to transcribe");
-            back_to_idle(generation);
+            back_to_idle(generation, None);
             return;
         }
 
@@ -1098,8 +1146,10 @@ struct Delivery {
     generation: u64,
 }
 
-/// Back to idle, unless a newer dictation owns the state by now.
-fn back_to_idle(generation: u64) {
+/// Back to idle, unless a newer dictation owns the state by now. `tag` is what
+/// the pill names for a moment (pasted, clipboard command, copied); without one
+/// it leaves right away.
+fn back_to_idle(generation: u64, tag: Option<DoneTag>) {
     let snapshot = {
         let mut s = lock();
         if s.generation != generation || matches!(s.public.phase, Phase::Recording) {
@@ -1110,7 +1160,7 @@ fn back_to_idle(generation: u64) {
         s.selection.clear();
         s.public.clone()
     };
-    crate::pill::set_state(PillState::Done);
+    crate::pill::set_state(PillState::Done { tag });
     emit_state(&snapshot);
 }
 
@@ -1121,7 +1171,7 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
         return Ok(());
     }
     if raw.is_empty() {
-        back_to_idle(delivery.generation);
+        back_to_idle(delivery.generation, None);
         return Ok(());
     }
 
@@ -1166,17 +1216,17 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
 
     // The spoken clipboard phrase becomes the clipboard text (read now, before Spechy
     // touches the clipboard for pasting). Command mode works on a selection and skips it.
-    let text = if command {
-        text
+    let (text, clipboard_inserted) = if command {
+        (text, false)
     } else {
         let (text, clip) = crate::polish::insert_clipboard(&text, &settings.clipboard_phrase, crate::paste::get_clipboard_text);
         if clip == crate::polish::ClipboardUse::Empty {
             toast("info", "Your clipboard has no text to insert.");
         }
-        text
+        (text, clip == crate::polish::ClipboardUse::Inserted)
     };
     if text.trim().is_empty() {
-        back_to_idle(delivery.generation);
+        back_to_idle(delivery.generation, None);
         return Ok(());
     }
 
@@ -1184,11 +1234,12 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
     // old `scratchpad_pinned` setting is ignored: a pinned value left over from an
     // older version must never swallow dictations into a page nobody can open.
     // Spechy's own window is a normal target too (onboarding practice box).
+    let mut landed = DoneTag::Pasted;
     if delivery.target.is_some_and(crate::winutil::is_own_process_window) {
         // Spechy's own window (onboarding practice box, any text field): moving the
         // focus to the top-level window and sending Ctrl+V loses the WebView's
         // text field, so the page inserts the text itself.
-        insert_into_own_window(&text)?;
+        landed = insert_into_own_window(&text)?;
     } else if let Some(target_hwnd) = delivery.target {
         crate::winutil::focus_hwnd(target_hwnd);
         // Give the target a moment to take the focus back before Ctrl+V.
@@ -1203,7 +1254,10 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
     } else {
         crate::paste::set_clipboard(&text)?;
         toast("success", "The dictation is on your clipboard.");
+        landed = DoneTag::Copied;
     }
+    // The pill says when the spoken clipboard command did its job.
+    let done_tag = if landed == DoneTag::Pasted && clipboard_inserted { DoneTag::Clipboard } else { landed };
 
     // 4) History.
     let latency_ms = delivery.started.elapsed().as_millis() as i64;
@@ -1238,24 +1292,25 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
 
     // 5) Back to idle.
     log::info!("dictation {} delivered ({} words)", delivery.generation, entry.word_count);
-    back_to_idle(delivery.generation);
+    back_to_idle(delivery.generation, Some(done_tag));
     Ok(())
 }
 
 /// Hand a finished dictation to Spechy's own page, which inserts it at the
 /// cursor of the text field last focused there. Without a page (window closed)
-/// the text goes to the clipboard.
-fn insert_into_own_window(text: &str) -> Result<(), String> {
+/// the text goes to the clipboard. Returns where it landed, for the pill.
+fn insert_into_own_window(text: &str) -> Result<DoneTag, String> {
     use tauri::Manager;
     let page = app().and_then(|app| app.get_webview_window("main"));
     match page {
         Some(window) => window
             .emit(crate::model::EV_INSERT_TEXT, serde_json::json!({ "text": text }))
+            .map(|_| DoneTag::Pasted)
             .map_err(|e| format!("The text could not reach the Spechy window: {e}")),
         None => {
             crate::paste::set_clipboard(text)?;
             toast("success", "The dictation is on your clipboard.");
-            Ok(())
+            Ok(DoneTag::Copied)
         }
     }
 }
@@ -1484,6 +1539,30 @@ mod tests {
     }
 
     #[test]
+    fn dictated_file_names_are_not_watermarks() {
+        // A short push-to-talk clip is often "mostly quiet": its trailing file
+        // name used to go as a link, a bare file name dropped the whole dictation.
+        assert_eq!(strip_artifacts("öffne die main.rs", true), "öffne die main.rs");
+        assert_eq!(strip_artifacts("README.md", false), "README.md");
+        assert_eq!(strip_artifacts("lies package.json und Node.js", true), "lies package.json und Node.js");
+        // Real domains still count as links.
+        assert_eq!(strip_artifacts("echter text www.junk.md", true), "echter text");
+        assert_eq!(strip_artifacts("feyyaz.tv", false), "");
+    }
+
+    #[test]
+    fn a_one_word_dictation_survives() {
+        // From 0.1.9 on every one-word transcript counted as "only a link".
+        for word in ["Ja.", "Danke.", "Okay", "Spechy"] {
+            assert_eq!(strip_artifacts(word, false), word);
+            assert_eq!(strip_artifacts(word, true), word);
+        }
+        // A real word in front of a link is no watermark either.
+        assert!(!is_url_only("hallo www.example.de"));
+        assert!(is_url_only("www.example.de"));
+    }
+
+    #[test]
     fn a_retry_joins_the_kept_text_and_the_new_transcripts_in_order() {
         let settings = custom_settings(&fake_server("second part", 2));
         let mut parts = vec![Part::Audio(loud_wav()), Part::Text("middle".into()), Part::Audio(loud_wav())];
@@ -1504,7 +1583,7 @@ mod tests {
             s.public.phase = Phase::Recording;
             s.public.mode = DictationMode::Prompt;
         }
-        back_to_idle(6);
+        back_to_idle(6, None);
         show_error("old failure", None, 6);
         let s = lock();
         assert_eq!(s.generation, 7);

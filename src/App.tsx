@@ -210,7 +210,10 @@ export default function App() {
             />
             <div className="shell">
               <Sidebar collapsed={collapsed} activeId={settingsOpen ? "settings" : view} />
-              <main className="content">{body}</main>
+              <main className="content">
+                {/* Keyed by view: each page change fades and rises in. */}
+                <div className="view-swap" key={view}>{body}</div>
+              </main>
             </div>
             {settingsOpen && <SettingsView open={settingsOpen} onClose={() => setSettingsOpen(false)} initialSection={settingsSection} />}
           </>

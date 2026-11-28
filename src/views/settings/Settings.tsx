@@ -1,7 +1,8 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Code, Hash, Laptop, Palette, Plug, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import { api } from "../../lib/ipc";
 import { safeCall } from "../../lib/mock";
+import { useSlidingIndicator } from "../../lib/slidingIndicator";
 import General from "./General";
 import SystemSection from "./System";
 import Providers from "./Providers";
@@ -41,6 +42,10 @@ function isSection(v: string | undefined): v is SectionId {
 export default function Settings({ open, onClose, initialSection }: { open: boolean; onClose: () => void; initialSection?: string }) {
   const [section, setSection] = useState<SectionId>(isSection(initialSection) ? initialSection : "general");
   const [version, setVersion] = useState("0.1.0");
+  const navRef = useRef<HTMLDivElement>(null);
+  const indicatorRef = useRef<HTMLDivElement>(null);
+  // `open` is part of the key: the panel can open without remounting, and must place right away.
+  useSlidingIndicator(navRef, indicatorRef, ".set-nav-item.active", open ? section : null);
 
   useEffect(() => { if (open && isSection(initialSection)) setSection(initialSection); }, [open, initialSection]);
 
@@ -58,7 +63,8 @@ export default function Settings({ open, onClose, initialSection }: { open: bool
     <div className="set-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="set-panel" role="dialog" aria-modal="true" aria-label="Settings">
         <nav className="set-nav">
-          <div className="set-nav-scroll">
+          <div ref={navRef} className="set-nav-scroll">
+            <div ref={indicatorRef} className="set-nav-indicator" aria-hidden="true" />
             <div className="section-label set-nav-label">Settings</div>
             {SECTIONS.filter((s) => s.group === "settings").map((s) => (
               <button

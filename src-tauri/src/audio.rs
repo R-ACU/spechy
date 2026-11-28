@@ -156,14 +156,22 @@ impl Drop for Recorder {
 
 // ------------------------------------------------------------------ silence
 
-/// Windows below this RMS count as silence. Same threshold the pipeline uses
-/// for the whole-recording check.
+/// The speech gate never goes above this RMS: windows below it can count as
+/// silence. Each recording gets its own gate from its noise floor (`levels`),
+/// because a fixed 0.01 cut real words out of quiet microphones.
 #[cfg(not(target_os = "linux"))]
-pub const SILENCE_RMS: f32 = 0.01;
+const GATE_MAX: f32 = 0.01;
 /// A USB microphone under PipeWire idles around 0.0003 and speaks around 0.005:
 /// 0.01 dropped every dictation there as silence (same value as the old script).
 #[cfg(target_os = "linux")]
-pub const SILENCE_RMS: f32 = 0.002;
+const GATE_MAX: f32 = 0.002;
+/// The gate never goes below this, so a perfectly silent recording (a mic with
+/// noise suppression delivers exact zeros) still counts as silent.
+const GATE_MIN: f32 = 0.0015;
+/// The gate sits this far above the noise floor (about +10 dB).
+const GATE_OVER_FLOOR: f32 = 3.2;
+/// The noise floor is this percentile of the 50 ms window levels.
+const FLOOR_PERCENTILE: f32 = 0.15;
 /// Analysis window: 50 ms, same resolution as the level meter.
 const SILENCE_WINDOW: usize = LEVEL_CHUNK;
 /// Silence kept before the first and after the last speech window so word
@@ -201,15 +209,53 @@ fn window_rms(samples: &[i16]) -> Vec<f32> {
         .collect()
 }
 
+/// Level picture of one recording, from its 50 ms window RMS values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Levels {
+    /// Noise floor: a low percentile of the window levels.
+    pub floor: f32,
+    /// Windows at or above this count as speech.
+    pub gate: f32,
+    /// Loudest window.
+    pub peak: f32,
+    /// Share of windows at or above the gate.
+    pub speech: f32,
+}
+
+/// Gate and floor for one recording. The gate follows the noise floor of this
+/// very recording, between GATE_MIN and GATE_MAX: a quiet USB microphone keeps
+/// its quiet words, a noisy room does not open the gate for its hum. A short
+/// clip that is speech from end to end has a "floor" that is really quiet
+/// speech; GATE_MAX caps the gate there at the old fixed value.
+fn levels_of(rms: &[f32]) -> Levels {
+    if rms.is_empty() {
+        return Levels { floor: 0.0, gate: GATE_MAX, peak: 0.0, speech: 0.0 };
+    }
+    let mut sorted = rms.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let floor = sorted[((sorted.len() - 1) as f32 * FLOOR_PERCENTILE) as usize];
+    let gate = (floor * GATE_OVER_FLOOR).clamp(GATE_MIN, GATE_MAX);
+    let peak = *sorted.last().unwrap_or(&0.0);
+    let speech = rms.iter().filter(|&&r| r >= gate).count() as f32 / rms.len() as f32;
+    Levels { floor, gate, peak, speech }
+}
+
+/// Level picture of a WAV we encoded ourselves.
+pub fn levels(wav: &[u8]) -> Levels {
+    levels_of(&window_rms(&decode_wav(wav)))
+}
+
+/// Whether a recording holds anything worth transcribing: its loudest window
+/// clearly stands out of its own noise floor. Never stricter than the old
+/// fixed check (a window at GATE_MAX always counts).
+pub fn has_speech(levels: &Levels) -> bool {
+    levels.peak >= (levels.gate * 2.0).min(GATE_MAX)
+}
+
 /// Share of 50 ms windows holding speech-level audio. Low values mean the
 /// recording is mostly silence or noise, where Whisper tends to hallucinate.
 pub fn speech_fraction(wav: &[u8]) -> f32 {
-    let rms = window_rms(&decode_wav(wav));
-    if rms.is_empty() {
-        return 0.0;
-    }
-    let speech = rms.iter().filter(|&&r| r >= SILENCE_RMS).count();
-    speech as f32 / rms.len() as f32
+    levels(wav).speech
 }
 
 /// Remove silence: the edges are trimmed and interior gaps longer than
@@ -218,23 +264,28 @@ pub fn speech_fraction(wav: &[u8]) -> f32 {
 pub fn trim_silence(wav: &[u8]) -> Vec<u8> {
     let samples = decode_wav(wav);
     let rms = window_rms(&samples);
-    let Some(first) = rms.iter().position(|&r| r >= SILENCE_RMS) else {
+    let level = levels_of(&rms);
+    if !has_speech(&level) {
+        return Vec::new();
+    }
+    let gate = level.gate;
+    let Some(first) = rms.iter().position(|&r| r >= gate) else {
         return Vec::new();
     };
-    let last = rms.iter().rposition(|&r| r >= SILENCE_RMS).unwrap();
+    let last = rms.iter().rposition(|&r| r >= gate).unwrap();
     let start = first.saturating_sub(EDGE_PAD);
     let end = (last + EDGE_PAD + 1).min(rms.len());
 
     let mut keep = vec![false; rms.len()];
     let mut i = start;
     while i < end {
-        if rms[i] >= SILENCE_RMS {
+        if rms[i] >= gate {
             keep[i] = true;
             i += 1;
             continue;
         }
         let gap_start = i;
-        while i < end && rms[i] < SILENCE_RMS {
+        while i < end && rms[i] < gate {
             i += 1;
         }
         let gap_end = i;
@@ -364,6 +415,7 @@ fn pick_device(wanted: &str) -> Result<cpal::Device, String> {
                 }
             }
         }
+        log::warn!("chosen microphone \"{wanted}\" not found, using the system default");
     }
     host.default_input_device()
         .ok_or_else(|| "No microphone found.".to_string())
@@ -485,7 +537,14 @@ fn open_device<L: Fn(f32) + Send + 'static>(
     let mut first_error: Option<String> = None;
     if let Some(config) = &default {
         match try_config(config) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                log::info!(
+                    "microphone opened: {} ({})",
+                    device_name(device).unwrap_or_default(),
+                    describe(config)
+                );
+                return Ok(stream);
+            }
             Err(error) => {
                 log::warn!("microphone format {} failed: {error}", describe(config));
                 first_error = Some(error);
@@ -500,7 +559,11 @@ fn open_device<L: Fn(f32) + Send + 'static>(
     for config in &fallbacks {
         match try_config(config) {
             Ok(stream) => {
-                log::info!("microphone opened with fallback format {}", describe(config));
+                log::info!(
+                    "microphone opened with fallback format: {} ({})",
+                    device_name(device).unwrap_or_default(),
+                    describe(config)
+                );
                 return Ok(stream);
             }
             Err(error) => {
@@ -541,6 +604,111 @@ fn level_from_rms(rms: f32) -> f32 {
     lifted.powf(0.7)
 }
 
+/// -6 dB point of the anti-alias low-pass. Whisper looks at 0 to 8 kHz; the
+/// filter is down by over 70 dB from about 8.4 kHz, so nothing above 8 kHz
+/// folds back into the band Whisper hears.
+const LOWPASS_CUTOFF_HZ: f64 = 7_600.0;
+/// Width of the filter's transition band; sets the tap count per source rate.
+const LOWPASS_TRANSITION_HZ: f64 = 1_600.0;
+
+/// Windowed-sinc low-pass (Blackman window) for `source_rate`, unity gain.
+fn lowpass_taps(source_rate: u32) -> Vec<f32> {
+    let rate = f64::from(source_rate);
+    // Blackman: transition width about 5.5 * rate / taps.
+    let mut count = (5.5 * rate / LOWPASS_TRANSITION_HZ).ceil() as usize;
+    if count % 2 == 0 {
+        count += 1;
+    }
+    let fc = LOWPASS_CUTOFF_HZ / rate;
+    let middle = (count - 1) as f64 / 2.0;
+    let mut taps: Vec<f64> = (0..count)
+        .map(|k| {
+            let x = k as f64 - middle;
+            let sinc = if x == 0.0 {
+                2.0 * fc
+            } else {
+                (2.0 * std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * x)
+            };
+            let phase = 2.0 * std::f64::consts::PI * k as f64 / (count - 1) as f64;
+            let window = 0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos();
+            sinc * window
+        })
+        .collect();
+    let sum: f64 = taps.iter().sum();
+    for tap in &mut taps {
+        *tap /= sum;
+    }
+    taps.into_iter().map(|t| t as f32).collect()
+}
+
+/// Mono stream at the device rate in, 16 kHz out. A microphone at 48 kHz
+/// delivers sound up to 24 kHz; picking every third sample without a filter
+/// folded hiss and sibilants above 8 kHz back into the speech band (a USB
+/// mic made Whisper worse than the laptop's own 16 kHz array). So a low-pass
+/// runs at the source rate first, then linear interpolation picks the
+/// output samples. Sources at or below 16 kHz skip the filter.
+struct Resampler {
+    ratio: f64,
+    taps: Vec<f32>,
+    /// The last `taps.len()` inputs, stored twice so one window is contiguous.
+    history: Vec<f32>,
+    pos: usize,
+    frame_index: f64,
+    next_out: f64,
+    previous: f32,
+}
+
+impl Resampler {
+    fn new(source_rate: u32) -> Resampler {
+        let source_rate = source_rate.max(1);
+        let taps = if source_rate > TARGET_RATE { lowpass_taps(source_rate) } else { Vec::new() };
+        let history = vec![0.0; taps.len() * 2];
+        Resampler {
+            ratio: f64::from(source_rate) / f64::from(TARGET_RATE),
+            taps,
+            history,
+            pos: 0,
+            frame_index: 0.0,
+            next_out: 0.0,
+            previous: 0.0,
+        }
+    }
+
+    fn filter(&mut self, sample: f32) -> f32 {
+        let n = self.taps.len();
+        if n == 0 {
+            return sample;
+        }
+        self.history[self.pos] = sample;
+        self.history[self.pos + n] = sample;
+        self.pos = (self.pos + 1) % n;
+        // Oldest to newest; the taps are symmetric.
+        self.history[self.pos..self.pos + n]
+            .iter()
+            .zip(&self.taps)
+            .map(|(x, t)| x * t)
+            .sum()
+    }
+
+    /// Feed one input frame; `emit` gets every 16 kHz sample that falls
+    /// between the previous and this frame.
+    fn push(&mut self, sample: f32, mut emit: impl FnMut(f32)) {
+        let current = self.filter(sample);
+        while self.next_out <= self.frame_index {
+            let t = (self.next_out - (self.frame_index - 1.0)).clamp(0.0, 1.0) as f32;
+            emit(self.previous + (current - self.previous) * t);
+            self.next_out += self.ratio;
+        }
+        self.previous = current;
+        self.frame_index += 1.0;
+    }
+}
+
+/// cpal 0.18 flags the first packet after a start as a discontinuity, although
+/// it arrives whole (measured 240 to 260 ms after the stream is built). Errors
+/// this early are noise; later ones are real drops.
+const STARTUP_ERROR_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn run<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -553,20 +721,27 @@ where
     f32: FromSample<T>,
 {
     let channels = config.channels.max(1) as usize;
-    let source_rate = config.sample_rate.max(1) as f64;
-    let ratio = source_rate / TARGET_RATE as f64;
-
-    // Resampler state, kept across callbacks.
-    let mut frame_index: f64 = 0.0;
-    let mut next_out: f64 = 0.0;
-    let mut previous: f32 = 0.0;
+    let mut resampler = Resampler::new(config.sample_rate);
     // Level accumulator.
     let mut square_sum: f64 = 0.0;
     let mut square_count: usize = 0;
+    // Per-channel level over the first second, logged once: a stereo USB mic
+    // with one dead channel halves its level in the mono mix.
+    let probe_frames = config.sample_rate.max(1) as usize;
+    let mut probe_seen: usize = 0;
+    let mut probe_sums: Vec<f64> = vec![0.0; channels];
 
     let mut converted: Vec<i16> = Vec::with_capacity(4096);
 
-    let error_callback = |error| log::warn!("microphone stream error: {error}");
+    let opened = std::time::Instant::now();
+    let error_callback = move |error| {
+        let after = opened.elapsed();
+        if after < STARTUP_ERROR_GRACE {
+            log::debug!("microphone stream error at start (ignored): {error}");
+        } else {
+            log::warn!("microphone stream error after {} ms: {error}", after.as_millis());
+        }
+    };
 
     let stream = device
         .build_input_stream(
@@ -575,23 +750,30 @@ where
                 converted.clear();
                 for frame in data.chunks(channels) {
                     let mut mono = 0.0f32;
-                    for sample in frame {
-                        mono += f32::from_sample_(*sample);
+                    for (channel, sample) in frame.iter().enumerate() {
+                        let value = f32::from_sample_(*sample);
+                        mono += value;
+                        if probe_seen < probe_frames {
+                            probe_sums[channel] += f64::from(value * value);
+                        }
                     }
                     mono /= frame.len().max(1) as f32;
-
-                    // Emit every output sample that falls between the previous
-                    // and the current input frame (linear interpolation).
-                    while next_out <= frame_index {
-                        let t = (next_out - (frame_index - 1.0)).clamp(0.0, 1.0) as f32;
-                        let value = previous + (mono - previous) * t;
-                        converted.push((value.clamp(-1.0, 1.0) * 32767.0) as i16);
-                        square_sum += (value * value) as f64;
-                        square_count += 1;
-                        next_out += ratio;
+                    if probe_seen < probe_frames {
+                        probe_seen += 1;
+                        if probe_seen == probe_frames {
+                            let levels: Vec<String> = probe_sums
+                                .iter()
+                                .map(|sum| format!("{:.4}", (sum / probe_frames as f64).sqrt()))
+                                .collect();
+                            log::info!("microphone channel levels (first second): {}", levels.join(" / "));
+                        }
                     }
-                    previous = mono;
-                    frame_index += 1.0;
+
+                    resampler.push(mono, |value| {
+                        converted.push((value.clamp(-1.0, 1.0) * 32767.0) as i16);
+                        square_sum += f64::from(value * value);
+                        square_count += 1;
+                    });
                 }
 
                 if !converted.is_empty() {
@@ -679,6 +861,116 @@ mod tests {
         // The 0.5 s pause survives whole, the 4 s pause shrinks to 2 * GAP_KEEP.
         assert!(decoded.len() <= 8000 * 3 + (EDGE_PAD + GAP_KEEP * 2 + 2) * SILENCE_WINDOW);
         assert!(decoded.len() >= 8000 * 3 + 8000);
+    }
+
+    /// RMS of a sine at `freq` after the resampler, skipping the filter's warm-up.
+    fn resampled_sine_rms(source_rate: u32, freq: f64, amplitude: f32) -> (f32, usize) {
+        let mut resampler = Resampler::new(source_rate);
+        let mut out: Vec<f32> = Vec::new();
+        for n in 0..source_rate as usize {
+            let x = amplitude * (2.0 * std::f64::consts::PI * freq * n as f64 / f64::from(source_rate)).sin() as f32;
+            resampler.push(x, |y| out.push(y));
+        }
+        let count = out.len();
+        let tail = &out[400..];
+        let rms = (tail.iter().map(|y| y * y).sum::<f32>() / tail.len() as f32).sqrt();
+        (rms, count)
+    }
+
+    fn db(ratio: f32) -> f32 {
+        20.0 * ratio.log10()
+    }
+
+    #[test]
+    fn resampler_keeps_the_speech_band() {
+        let input_rms = 0.5 / 2f32.sqrt();
+        for rate in [48_000, 44_100, 96_000] {
+            for freq in [300.0, 1_000.0, 3_000.0, 5_000.0] {
+                let (rms, _) = resampled_sine_rms(rate, freq, 0.5);
+                let change = db(rms / input_rms);
+                assert!(change.abs() < 1.0, "{rate} Hz source, {freq} Hz tone changed by {change:.2} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn resampler_stops_sound_above_8khz_from_folding_back() {
+        // Without the low-pass these came out at full level as 6, 4 and 4.1 kHz.
+        let input_rms = 0.5 / 2f32.sqrt();
+        for (rate, freq) in [(48_000, 10_000.0), (48_000, 12_000.0), (44_100, 12_000.0), (48_000, 18_000.0)] {
+            let (rms, _) = resampled_sine_rms(rate, freq, 0.5);
+            let change = db(rms.max(1e-9) / input_rms);
+            assert!(change < -50.0, "{rate} Hz source, {freq} Hz tone only down {change:.1} dB");
+        }
+    }
+
+    #[test]
+    fn resampler_delivers_16khz() {
+        for rate in [16_000u32, 44_100, 48_000] {
+            let (_, count) = resampled_sine_rms(rate, 1_000.0, 0.1);
+            assert!((15_999..=16_001).contains(&count), "{rate} Hz source gave {count} samples per second");
+        }
+        // A 16 kHz source passes through unchanged.
+        let mut resampler = Resampler::new(16_000);
+        let mut out = Vec::new();
+        let input = [0.1f32, -0.2, 0.3];
+        for x in input {
+            resampler.push(x, |y| out.push(y));
+        }
+        assert_eq!(out.len(), input.len());
+        for (got, want) in out.iter().zip(input) {
+            assert!((got - want).abs() < 1e-6, "{got} != {want}");
+        }
+    }
+
+    /// Deterministic noise with roughly the given RMS.
+    fn noise(count: usize, rms: f32, seed: &mut u32) -> Vec<i16> {
+        (0..count)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let uniform = (*seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0;
+                (uniform * rms * 3f32.sqrt() * 32767.0) as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn trim_silence_keeps_quiet_speech_of_a_quiet_microphone() {
+        // A USB mic that idles at 0.0003 and speaks at 0.005, with a softer
+        // stretch at 0.003: the old fixed 0.01 threw all of it away.
+        let mut seed = 7;
+        let mut samples = noise(8_000, 0.0003, &mut seed);
+        samples.extend(noise(16_000, 0.005, &mut seed));
+        samples.extend(noise(9_600, 0.003, &mut seed));
+        samples.extend(noise(16_000, 0.005, &mut seed));
+        samples.extend(noise(8_000, 0.0003, &mut seed));
+        let wav = encode_wav(&samples);
+        let level = levels(&wav);
+        assert!(level.gate < 0.003, "gate {} would cut the soft stretch", level.gate);
+        let kept = decode_wav(&trim_silence(&wav)).len();
+        assert!(kept >= 16_000 + 9_600 + 16_000, "only {kept} samples kept");
+    }
+
+    #[test]
+    fn steady_noise_without_speech_stays_silent() {
+        let mut seed = 11;
+        // Relative to the cap, so the test holds for the Linux cap (0.002) too.
+        for rms in [GATE_MAX * 0.05, GATE_MAX * 0.2, GATE_MAX * 0.4] {
+            let wav = encode_wav(&noise(32_000, rms, &mut seed));
+            assert!(trim_silence(&wav).is_empty(), "noise at {rms} counted as speech");
+            assert!(!has_speech(&levels(&wav)));
+        }
+    }
+
+    #[test]
+    fn the_gate_never_rises_above_the_old_fixed_value() {
+        // Speech from end to end: the "floor" is quiet speech, the gate stays capped.
+        let mut seed = 3;
+        let wav = encode_wav(&noise(32_000, 0.05, &mut seed));
+        let level = levels(&wav);
+        assert!(level.gate <= GATE_MAX);
+        assert!(has_speech(&level));
+        assert_eq!(decode_wav(&trim_silence(&wav)).len(), 32_000);
     }
 
     #[test]
