@@ -1,0 +1,12 @@
+# TESTCODE (2026-11-29): dummy payload for testing Spechy-Setup.exe without the real NSIS setup.
+[package]
+name = "dummy-payload"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+strip = true

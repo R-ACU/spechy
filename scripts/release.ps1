@@ -15,12 +15,16 @@ $dirty = & git status --porcelain
 if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Commit source changes before releasing.' }
 Invoke-Checked 'npx.cmd' @('tsc', '--noEmit', '-p', '.')
 Invoke-Checked 'cargo' @('test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '--lib')
+Invoke-Checked 'cargo' @('test', '--locked', '--manifest-path', 'installer/Cargo.toml')
 Invoke-Checked 'npm.cmd' @('run', 'tauri', 'build', '--', '--', '--locked')
 $installer = Get-Item -LiteralPath "src-tauri/target/release/bundle/nsis/Spechy_${version}_x64-setup.exe"
+$appExe = Get-Item -LiteralPath 'src-tauri/target/release/spechy.exe'
+# The published Spechy-Setup.exe is the native setup window (installer/) carrying this NSIS setup.
+$wrapper = & (Join-Path $PWD 'installer/build.ps1') -Payload $installer.FullName -Version $version -ExeBytes $appExe.Length | Select-Object -Last 1
 $out = Join-Path $PWD 'src-tauri/target/publish'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $setup = Join-Path $out 'Spechy-Setup.exe'
-Copy-Item -LiteralPath $installer.FullName -Destination $setup -Force
+Copy-Item -LiteralPath $wrapper.FullName -Destination $setup -Force
 $checksum = Join-Path $out 'SHA256SUMS.txt'
 ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant() + '  Spechy-Setup.exe') | Set-Content -Encoding ascii -LiteralPath $checksum
 $tag = "v$version"

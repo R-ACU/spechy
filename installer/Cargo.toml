@@ -1,0 +1,70 @@
+[package]
+name = "spechy-setup"
+version = "0.1.0"
+edition = "2021"
+description = "Spechy Setup: native installer window around the Tauri NSIS setup"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+# Not part of any workspace (src-tauri is its own package); own target directory.
+[workspace]
+
+[[bin]]
+name = "Spechy-Setup"
+path = "src/main.rs"
+
+[features]
+# TESTCODE (2026-11-29): sandbox build for the dummy payload. Every side effect (autostart,
+# desktop shortcut, settings.json, default folder, launch) goes to %TEMP%\spechy-setup-sandbox
+# instead of the real places. Remove together with dummy-payload/ once the installer is accepted.
+sandbox = []
+
+[dependencies]
+ab_glyph = "0.2"
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_System_Memory",
+  "Win32_System_DataExchange",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_Registry",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_Storage_FileSystem",
+  "Win32_Security",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Controls",
+  "Win32_System_SystemInformation",
+  "Win32_System_Environment",
+]
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+png = "0.17"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+# Tests render real frames; keep them fast.
+[profile.test]
+opt-level = 2
