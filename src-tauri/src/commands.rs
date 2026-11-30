@@ -42,6 +42,9 @@ pub fn set_settings(app: tauri::AppHandle, settings: Settings) -> Result<Setting
             return Err("Paste last dictation must not overlap another shortcut.".into());
         }
     }
+    // The backend counts the clipboard hint itself; a page with an older copy must not reset it.
+    let mut settings = settings;
+    settings.clipboard_hint_count = settings.clipboard_hint_count.max(crate::settings::current().clipboard_hint_count);
     let stored = crate::settings::set(settings)?;
     let _ = app.emit(EV_SETTINGS_CHANGED, &stored);
     Ok(stored)
@@ -269,6 +272,7 @@ pub fn repolish_history(id: String) -> Result<HistoryEntry, String> {
         command_instruction: None,
         prompt_mode: entry.mode == crate::model::DictationMode::Prompt,
         selection: None,
+        screen_terms: &[],
     })?;
     crate::db::update_history_text(&id, &result.text)?;
     crate::db::get_history(&id)
@@ -333,6 +337,36 @@ pub fn update_dictionary(entry: DictionaryEntry) -> Result<DictionaryEntry, Stri
 #[tauri::command]
 pub fn delete_dictionary(id: String) -> Result<(), String> {
     crate::db::delete_dictionary(&id)
+}
+
+#[tauri::command]
+pub fn list_dictionary_suggestions() -> Result<Vec<crate::model::DictionarySuggestion>, String> {
+    crate::db::list_dictionary_suggestions()
+}
+
+/// The user took a suggested correction: it becomes a dictionary entry.
+#[tauri::command]
+pub fn accept_dictionary_suggestion(misspelling: String, word: String) -> Result<DictionaryEntry, String> {
+    let entry = DictionaryEntry {
+        id: new_id(),
+        word: word.trim().to_string(),
+        misspelling: misspelling.trim().to_string(),
+        auto_learned: true,
+        starred: false,
+        created_at: now_ms(),
+        uses: 0,
+    };
+    if entry.word.is_empty() {
+        return Err("The word must not be empty".into());
+    }
+    crate::db::upsert_dictionary(&entry)?;
+    crate::db::close_dictionary_suggestion(&misspelling, &word, false)?;
+    Ok(entry)
+}
+
+#[tauri::command]
+pub fn dismiss_dictionary_suggestion(misspelling: String, word: String) -> Result<(), String> {
+    crate::db::close_dictionary_suggestion(&misspelling, &word, true)
 }
 
 // ---------- Snippets ----------

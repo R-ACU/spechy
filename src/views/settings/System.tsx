@@ -29,6 +29,12 @@ export default function SystemSection() {
         <Row label="Launch app at login" sub="Start Spechy in the background when Windows starts.">
           <Toggle on={settings.launchAtLogin} onChange={(v) => void update({ launchAtLogin: v })} />
         </Row>
+        <Row
+          label="Return to the starting window"
+          sub="Paste into the app where you started dictating, even if you switched windows. Off: paste wherever you are when it finishes."
+        >
+          <Toggle on={settings.returnToStartWindow} onChange={(v) => void update({ returnToStartWindow: v })} />
+        </Row>
         <Row label="Show pill at all times" sub="Keep the floating pill visible, not only while dictating.">
           <Toggle on={settings.showPillAlways} onChange={(v) => void update({ showPillAlways: v })} />
         </Row>

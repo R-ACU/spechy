@@ -137,6 +137,16 @@ export interface Settings {
   /** Mute other apps (music, videos) while the microphone records. */
   muteWhileDictating: boolean;
   liveTranscript: boolean;
+  /** Paste into the window where the dictation started, even after switching windows. */
+  returnToStartWindow: boolean;
+  /** The one-time notice about returnToStartWindow was shown. */
+  returnNoticeShown: boolean;
+  /** Read names from the target window at dictation start as spelling hints. */
+  useScreenContext: boolean;
+  /** Offer a word you corrected right after a paste as a dictionary entry. */
+  suggestWords: boolean;
+  /** How often the pill suggested the spoken clipboard command after a manual Ctrl+V. */
+  clipboardHintCount: number;
   vibeCoding: boolean;
   vibeCodingApps: string[];
   providers: Providers;
@@ -158,6 +168,7 @@ export interface HistoryPage { entries: HistoryEntry[]; total: number }
 export interface FailedDictation {
   id: string; createdAt: number; mode: DictationMode; appName: string; appTitle: string; durationMs: number; error: string;
 }
+export interface DictionarySuggestion { misspelling: string; word: string; createdAt: number }
 export interface DictionaryEntry { id: string; word: string; misspelling: string; autoLearned: boolean; starred: boolean; createdAt: number; uses: number }
 export interface Snippet { id: string; trigger: string; text: string; createdAt: number; uses: number }
 export interface Transform { id: string; name: string; prompt: string; builtin: boolean; createdAt: number }
@@ -301,6 +312,12 @@ export const api = {
   addDictionary: (word: string, misspelling: string) => invoke<DictionaryEntry>("add_dictionary", { word, misspelling }),
   updateDictionary: (entry: DictionaryEntry) => invoke<DictionaryEntry>("update_dictionary", { entry }),
   deleteDictionary: (id: string) => invoke<void>("delete_dictionary", { id }),
+  /** Words corrected right after a paste, newest first (only offered, never added on their own). */
+  listDictionarySuggestions: () => invoke<DictionarySuggestion[]>("list_dictionary_suggestions"),
+  acceptDictionarySuggestion: (misspelling: string, word: string) =>
+    invoke<DictionaryEntry>("accept_dictionary_suggestion", { misspelling, word }),
+  dismissDictionarySuggestion: (misspelling: string, word: string) =>
+    invoke<void>("dismiss_dictionary_suggestion", { misspelling, word }),
   // snippets
   listSnippets: () => invoke<Snippet[]>("list_snippets"),
   addSnippet: (trigger: string, text: string) => invoke<Snippet>("add_snippet", { trigger, text }),
@@ -371,6 +388,9 @@ export const events = {
   onScratchpad: (cb: (text: string) => void): Promise<UnlistenFn> => listen<string>("spechy://scratchpad", (e) => cb(e.payload)),
   onFailedChanged: (cb: (list: FailedDictation[]) => void): Promise<UnlistenFn> => listen<FailedDictation[]>("spechy://failed-changed", (e) => cb(e.payload)),
   onInsertText: (cb: (p: InsertText) => void): Promise<UnlistenFn> => listen<InsertText>(EV_INSERT_TEXT, (e) => cb(e.payload)),
+  /** A new word suggestion arrived. Mirrors EV_DICTIONARY_SUGGESTIONS in model.rs. */
+  onDictionarySuggestions: (cb: (list: DictionarySuggestion[]) => void): Promise<UnlistenFn> =>
+    listen<DictionarySuggestion[]>("spechy://dictionary-suggestions", (e) => cb(e.payload)),
   /** Economy changed without the page asking (dictation rewards). Mirrors EV_ECONOMY_CHANGED in economy.rs. */
   onEconomyChanged: (cb: (s: EconomyState) => void): Promise<UnlistenFn> => listen<EconomyState>("spechy://economy-changed", (e) => cb(e.payload)),
 };

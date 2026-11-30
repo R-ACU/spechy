@@ -16,9 +16,11 @@ pub mod local_models;
 pub mod local_server;
 pub mod mictest;
 pub mod model;
+pub mod notice;
 pub mod paste;
 pub mod pill;
 pub mod pipeline;
+pub mod screen_context;
 pub mod polish;
 pub mod settings;
 pub mod sound;
@@ -51,6 +53,12 @@ pub fn run() {
             snake::snake_start,
             snake::snake_stop,
             commands::get_settings,
+            commands::list_dictionary_suggestions,
+            commands::accept_dictionary_suggestion,
+            commands::dismiss_dictionary_suggestion,
+            notice::notice_disable_return,
+            notice::notice_close,
+            notice::notice_dev_show,
             commands::suspend_hotkeys,
             commands::set_settings,
             commands::list_microphones,
@@ -159,7 +167,8 @@ pub fn run() {
             // A window closed while a shortcut was being recorded never sends
             // the "resume" call: the hotkeys must not stay paused behind it.
             // The Voice Snake listener belongs to the window's Games view: no window, no mic.
-            WindowEvent::Destroyed => {
+            // Only the main window counts; the notice window comes and goes on its own.
+            WindowEvent::Destroyed if window.label() == "main" => {
                 hotkey::set_suspended(false);
                 snake::stop_all();
             }

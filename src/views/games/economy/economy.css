@@ -28,7 +28,8 @@
     inset 0 0 0 calc(var(--s) * .19) var(--coin-rim-inner),
     0 1px 0 var(--coin-drop);
 }
-.coin b { font: 800 calc(var(--s) * .56)/1 var(--font); color: var(--coin-ink); transform: translateY(.02em); }
+/* Own class with two-class weight: rules like ".sp-week b" in a parent must never resize the S. */
+.coin .coin-s { display: block; font: 800 calc(var(--s) * .56)/1 var(--font); color: var(--coin-ink); transform: translateY(.02em); }
 .coin-fly { position: fixed; left: 0; top: 0; z-index: 400; pointer-events: none; --s: 20px; will-change: transform; }
 
 .coin-chip {

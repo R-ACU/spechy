@@ -7,7 +7,7 @@ import { displayedBalance, fmtCoins, useEconomy } from "../../../lib/economy";
 export function Coin({ size = 16 }: { size?: number }) {
   return (
     <span className="coin" style={{ "--s": `${size}px` } as CSSProperties} aria-hidden="true">
-      <b>S</b>
+      <span className="coin-s">S</span>
     </span>
   );
 }

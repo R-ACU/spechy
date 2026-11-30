@@ -213,7 +213,7 @@ fn try_lock() -> Option<std::sync::MutexGuard<'static, PipelineState>> {
     }
 }
 
-fn app() -> Option<&'static AppHandle> {
+pub(crate) fn app() -> Option<&'static AppHandle> {
     APP.get()
 }
 
@@ -347,7 +347,39 @@ fn on_hotkey(event: crate::hotkey::HotkeyEvent) {
             }
         },
         E::Escape => cancel(),
+        E::Typed => crate::screen_context::user_typed(),
+        E::UserPaste => clipboard_hint(),
     }
+}
+
+/// The pill suggests the spoken clipboard command this many times, then never again.
+const CLIPBOARD_HINT_MAX: u32 = 5;
+
+/// The first phrase of the spoken clipboard command, if it is on and the hint is still due.
+fn clipboard_hint_phrase(settings: &crate::model::Settings) -> Option<String> {
+    if settings.clipboard_hint_count >= CLIPBOARD_HINT_MAX {
+        return None;
+    }
+    settings.clipboard_phrase.split(',').map(str::trim).find(|p| !p.is_empty()).map(str::to_string)
+}
+
+/// The user pasted by hand right after a dictation (links, references): next time the
+/// spoken clipboard command does it. Shown at most `CLIPBOARD_HINT_MAX` times.
+fn clipboard_hint() {
+    if !matches!(state().phase, Phase::Idle) {
+        return; // a new dictation is running
+    }
+    let mut settings = crate::settings::current();
+    let Some(phrase) = clipboard_hint_phrase(&settings) else { return };
+    settings.clipboard_hint_count += 1;
+    if let Err(e) = crate::settings::save(&settings) {
+        log::warn!("clipboard hint: could not count it: {e}");
+    }
+    if let Some(app) = app() {
+        let _ = app.emit(crate::model::EV_SETTINGS_CHANGED, &settings);
+    }
+    log::info!("clipboard hint shown ({} of {CLIPBOARD_HINT_MAX})", settings.clipboard_hint_count);
+    crate::pill::show_say_hint(&phrase);
 }
 
 /// The mode of the dictation that is recording right now.
@@ -494,6 +526,8 @@ fn start_inner(mode: DictationMode) -> Result<(), String> {
     };
 
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    // A manual Ctrl+V from now on belongs to this dictation, not the last paste.
+    crate::hotkey::mark_delivered(false);
 
     let recorder = Recorder::start(&settings.microphone, move |level| {
         // This runs inside the audio callback: waiting for the pipeline lock
@@ -534,6 +568,10 @@ fn start_inner(mode: DictationMode) -> Result<(), String> {
     }
     set_pill_retry(None);
     log::info!("dictation {generation} started ({mode:?})");
+    // Names from the target window as spelling hints; never waits, may find nothing.
+    if mode != DictationMode::Command {
+        crate::screen_context::capture(generation, app_info.hwnd, &app_info.process_name, &app_info.title);
+    }
 
     crate::hotkey::set_active(true);
     // The push-to-talk chord alone submits a hands-free dictation, so the hook has
@@ -582,7 +620,7 @@ fn spawn_partial_loop(generation: u64) {
         }
         let settings = crate::settings::current();
         let dictionary = crate::db::list_dictionary().unwrap_or_default();
-        let vocabulary: Vec<String> = dictionary.iter().map(|d| d.word.clone()).collect();
+        let vocabulary = vocabulary_for(&dictionary, generation);
         // Context only when the window reaches back to the segment start:
         // otherwise the text before the window is not what precedes the audio.
         let context = if clipped { String::new() } else { joined_text(&lock().parts) };
@@ -661,7 +699,7 @@ fn spawn_segment_loop(generation: u64) {
 
         let settings = crate::settings::current();
         let dictionary = crate::db::list_dictionary().unwrap_or_default();
-        let vocabulary: Vec<String> = dictionary.iter().map(|d| d.word.clone()).collect();
+        let vocabulary = vocabulary_for(&dictionary, generation);
         // The text before this segment helps the transcriber across the cut.
         let context = {
             let s = lock();
@@ -1077,7 +1115,7 @@ fn finish(
 ) -> Result<(), String> {
     let settings = crate::settings::current();
     let dictionary = crate::db::list_dictionary().unwrap_or_default();
-    let vocabulary: Vec<String> = dictionary.iter().map(|d| d.word.clone()).collect();
+    let vocabulary = vocabulary_for(&dictionary, job.generation);
 
     // Keep the last recording on disk for debugging mic problems (overwritten every time).
     #[cfg(debug_assertions)]
@@ -1129,6 +1167,18 @@ fn finish(
         generation,
     };
     deliver(&raw, &settings, delivery)
+}
+
+/// Whisper vocabulary: the dictionary words, then the names read from the screen for this
+/// dictation (`screen_context.rs`; none when nothing was read, then it is as before).
+fn vocabulary_for(dictionary: &[crate::model::DictionaryEntry], generation: u64) -> Vec<String> {
+    let mut vocabulary: Vec<String> = dictionary.iter().map(|d| d.word.clone()).collect();
+    for term in crate::screen_context::terms(generation) {
+        if !vocabulary.iter().any(|v| v.eq_ignore_ascii_case(&term)) {
+            vocabulary.push(term);
+        }
+    }
+    vocabulary
 }
 
 /// Where and how a transcript ends up once it exists.
@@ -1189,7 +1239,9 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
     let vibe = is_vibe_app(settings, &delivery.app_name);
     let command = delivery.mode == DictationMode::Command;
 
+    let screen_terms = crate::screen_context::terms(delivery.generation);
     let polished = crate::polish::polish(crate::polish::PolishContext {
+        screen_terms: &screen_terms,
         raw: &raw,
         settings,
         dictionary: &dictionary,
@@ -1235,12 +1287,34 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
     // older version must never swallow dictations into a page nobody can open.
     // Spechy's own window is a normal target too (onboarding practice box).
     let mut landed = DoneTag::Pasted;
-    if delivery.target.is_some_and(crate::winutil::is_own_process_window) {
+    let mut jumped_back = false;
+    // With "return to the start window" off, the text goes to whatever is in front now.
+    // Command mode replaces a selection, so it always goes back to where that was.
+    // The desktop and the taskbar take no text: no Ctrl+V there, the pill says how to
+    // paste instead (a started-on-the-desktop dictation goes to the window in front now).
+    let mut no_field = false;
+    let target = match delivery.target {
+        Some(start) => {
+            let follow_front = !settings.return_to_start_window && delivery.mode != DictationMode::Command;
+            let front = crate::winutil::foreground_app().hwnd;
+            let chosen = paste_target(start, front, follow_front, crate::winutil::is_shell_surface);
+            no_field = chosen.is_none();
+            chosen
+        }
+        None => None,
+    };
+    if no_field {
+        log::info!("dictation {}: no window that takes text, not pasted", delivery.generation);
+        crate::pill::set_paste_key(&settings.hotkeys.paste_last);
+        landed = DoneTag::NotPasted;
+    } else if target.is_some_and(crate::winutil::is_own_process_window) {
         // Spechy's own window (onboarding practice box, any text field): moving the
         // focus to the top-level window and sending Ctrl+V loses the WebView's
         // text field, so the page inserts the text itself.
         landed = insert_into_own_window(&text)?;
-    } else if let Some(target_hwnd) = delivery.target {
+    } else if let Some(target_hwnd) = target {
+        let front = crate::winutil::foreground_app().hwnd;
+        jumped_back = front != 0 && front != target_hwnd && !crate::winutil::is_own_process_window(front);
         crate::winutil::focus_hwnd(target_hwnd);
         // Give the target a moment to take the focus back before Ctrl+V.
         std::thread::sleep(Duration::from_millis(60));
@@ -1251,10 +1325,33 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
                 return Err(format!("The text could not be inserted, it is on the clipboard. {e2}"));
             }
         }
+        // Did Ctrl+V reach a text field? Only a sure "no" (a web page without a focused
+        // field, a button, the desktop) changes the badge; unclear apps count as pasted.
+        let field = crate::screen_context::field_state(target_hwnd, Duration::from_millis(150));
+        if field == crate::screen_context::FieldState::NotWritable {
+            log::info!("dictation {}: the paste target takes no text", delivery.generation);
+            crate::pill::set_paste_key(&settings.hotkeys.paste_last);
+            landed = DoneTag::NotPasted;
+        } else {
+            // A Ctrl+V by hand right after this gets the clipboard command hint.
+            if clipboard_hint_phrase(settings).is_some() {
+                crate::hotkey::mark_delivered(true);
+            }
+            // A word corrected in the field right after this becomes a suggestion.
+            // Not for the clipboard command (its text is not Spechy's) or Command mode.
+            if !clipboard_inserted && !command {
+                crate::screen_context::watch_corrections(target_hwnd, &text);
+            }
+        }
     } else {
         crate::paste::set_clipboard(&text)?;
         toast("success", "The dictation is on your clipboard.");
         landed = DoneTag::Copied;
+    }
+    // The first time Spechy pulls a window back to the front, it says so once and
+    // offers to switch that off.
+    if jumped_back && settings.return_to_start_window && !settings.return_notice_shown {
+        crate::notice::show_return_notice();
     }
     // The pill says when the spoken clipboard command did its job.
     let done_tag = if landed == DoneTag::Pasted && clipboard_inserted { DoneTag::Clipboard } else { landed };
@@ -1294,6 +1391,25 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
     log::info!("dictation {} delivered ({} words)", delivery.generation, entry.word_count);
     back_to_idle(delivery.generation, Some(done_tag));
     Ok(())
+}
+
+/// The window a finished dictation is pasted into, `None` when none can take text.
+/// `start` is where the dictation began, `front` the window in front now (0: none);
+/// `follow_front` is "return to the start window" switched off. The desktop and the
+/// taskbar (`is_shell`) never take text, so a dictation started there goes to the window
+/// in front now, and with nothing else in front it is not pasted at all.
+fn paste_target(start: isize, front: isize, follow_front: bool, is_shell: impl Fn(isize) -> bool) -> Option<isize> {
+    let usable = |h: isize| h != 0 && !is_shell(h);
+    if follow_front {
+        // Nothing in front for a moment (switching windows): the start window.
+        let pick = if front != 0 { front } else { start };
+        return usable(pick).then_some(pick);
+    }
+    if usable(start) {
+        Some(start)
+    } else {
+        usable(front).then_some(front)
+    }
 }
 
 /// Hand a finished dictation to Spechy's own page, which inserts it at the
@@ -1400,13 +1516,20 @@ pub fn retry(id: &str, into_target: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// An extra app from Settings > Vibe coding matches with or without ".exe" ("zeron" and
+/// "zeron.exe" both match zeron.exe); the process name is already lowercase.
+fn extra_app_matches(entry: &str, process_name: &str) -> bool {
+    let entry = entry.trim().to_lowercase();
+    !entry.is_empty() && (entry == process_name || format!("{entry}.exe") == process_name)
+}
+
 /// Coding context: the global toggle plus a known editor or terminal.
 fn is_vibe_app(settings: &crate::model::Settings, process_name: &str) -> bool {
     if !settings.vibe_coding {
         return false;
     }
     let name = process_name.to_lowercase();
-    if settings.vibe_coding_apps.iter().any(|a| a.to_lowercase() == name) {
+    if settings.vibe_coding_apps.iter().any(|a| extra_app_matches(a, &name)) {
         return true;
     }
     crate::winutil::app_category(&name, "") == "coding"
@@ -1416,6 +1539,89 @@ fn is_vibe_app(settings: &crate::model::Settings, process_name: &str) -> bool {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn the_desktop_and_the_taskbar_are_never_pasted_into() {
+        // 1 = an app, 2 = another app, 10 = desktop, 11 = taskbar.
+        let shell = |h: isize| h == 10 || h == 11;
+        // Return to the start window (default).
+        assert_eq!(paste_target(1, 2, false, shell), Some(1));
+        assert_eq!(paste_target(10, 10, false, shell), None, "desktop only");
+        assert_eq!(paste_target(10, 11, false, shell), None, "desktop, then the taskbar");
+        assert_eq!(paste_target(11, 10, false, shell), None, "taskbar, then the desktop");
+        assert_eq!(paste_target(10, 2, false, shell), Some(2), "started on the desktop, an app in front now");
+        assert_eq!(paste_target(0, 0, false, shell), None, "no window at all");
+        assert_eq!(paste_target(0, 2, false, shell), Some(2));
+        // Paste where the focus is now.
+        assert_eq!(paste_target(1, 2, true, shell), Some(2));
+        assert_eq!(paste_target(1, 10, true, shell), None, "the desktop is in front now");
+        assert_eq!(paste_target(1, 0, true, shell), Some(1), "nothing in front for a moment");
+        assert_eq!(paste_target(10, 0, true, shell), None);
+    }
+
+    #[test]
+    fn clipboard_hint_needs_a_phrase_and_stops_after_five() {
+        let mut s = crate::model::Settings::default();
+        s.clipboard_phrase = " , paste clipboard, clipboard rein".into();
+        assert_eq!(clipboard_hint_phrase(&s).as_deref(), Some("paste clipboard"));
+        s.clipboard_hint_count = CLIPBOARD_HINT_MAX - 1;
+        assert!(clipboard_hint_phrase(&s).is_some());
+        s.clipboard_hint_count = CLIPBOARD_HINT_MAX;
+        assert_eq!(clipboard_hint_phrase(&s), None);
+        s.clipboard_hint_count = 0;
+        s.clipboard_phrase = String::new();
+        assert_eq!(clipboard_hint_phrase(&s), None, "command switched off");
+    }
+
+    #[test]
+    fn shell_window_classes() {
+        for class in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            assert!(crate::winutil::is_shell_class(class), "{class}");
+        }
+        for class in ["CabinetWClass", "Notepad", "Chrome_WidgetWin_1", "SysListView32", ""] {
+            assert!(!crate::winutil::is_shell_class(class), "{class}");
+        }
+    }
+
+    /// The real desktop and taskbar windows of this session are recognized (read only).
+    #[cfg(windows)]
+    #[test]
+    fn the_real_desktop_and_taskbar_are_shell_surfaces() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        let progman = unsafe { FindWindowW(w!("Progman"), None) }.map(|h| h.0 as isize).unwrap_or(0);
+        let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.map(|h| h.0 as isize).unwrap_or(0);
+        if progman == 0 || tray == 0 {
+            return; // no Explorer shell (CI)
+        }
+        assert!(crate::winutil::is_shell_surface(progman));
+        assert!(crate::winutil::is_shell_surface(tray));
+        assert_eq!(paste_target(progman, tray, false, crate::winutil::is_shell_surface), None);
+    }
+
+    #[test]
+    fn without_screen_terms_the_vocabulary_is_the_dictionary() {
+        let entry = |w: &str| crate::model::DictionaryEntry {
+            id: w.into(),
+            word: w.into(),
+            misspelling: String::new(),
+            auto_learned: false,
+            starred: false,
+            created_at: 0,
+            uses: 0,
+        };
+        let dictionary = vec![entry("Spechy"), entry("AI-OS")];
+        // A generation no capture ever ran for.
+        assert_eq!(vocabulary_for(&dictionary, u64::MAX - 7), ["Spechy", "AI-OS"]);
+    }
+
+    #[test]
+    fn extra_coding_apps_match_with_or_without_exe() {
+        assert!(extra_app_matches("zeron", "zeron.exe"));
+        assert!(extra_app_matches(" Zeron.exe ", "zeron.exe"));
+        assert!(!extra_app_matches("zero", "zeron.exe"));
+        assert!(!extra_app_matches("", "zeron.exe"));
+    }
 
     #[test]
     fn trailing_watermark_links_are_dropped_from_real_speech() {

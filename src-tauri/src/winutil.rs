@@ -12,19 +12,25 @@ pub struct ForegroundApp {
 
 #[cfg(windows)]
 pub fn foreground_app() -> ForegroundApp {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return ForegroundApp::default();
+    }
+    app_for(hwnd.0 as isize)
+}
+
+/// Process name and title of any top-level window.
+#[cfg(windows)]
+pub fn app_for(hwnd: isize) -> ForegroundApp {
     use windows::Win32::Foundation::{CloseHandle, HWND, MAX_PATH};
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId};
 
     unsafe {
-        let hwnd: HWND = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return ForegroundApp::default();
-        }
+        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
 
         // Window title.
         let len = GetWindowTextLengthW(hwnd);
@@ -185,6 +191,31 @@ pub fn own_window_address() -> Option<String> {
         .and_then(|c| c.get("address")?.as_str().map(str::to_string))
 }
 
+/// The desktop or a taskbar: never a text field, and Ctrl+V there does nothing useful.
+/// UI Automation reports their focus as a plain pane, which the paste check has to
+/// treat as "unclear" (games look the same), so they are recognized by class.
+#[cfg(windows)]
+pub fn is_shell_surface(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    if hwnd == 0 {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(HWND(hwnd as *mut core::ffi::c_void), &mut buf) };
+    is_shell_class(&String::from_utf16_lossy(&buf[..n.max(0) as usize]))
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_shell_surface(_hwnd: isize) -> bool {
+    false
+}
+
+/// Window classes of the desktop (Progman, WorkerW) and the taskbars.
+pub fn is_shell_class(class: &str) -> bool {
+    matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
 /// The window belongs to Spechy itself (main window or pill).
 #[cfg(windows)]
 pub fn is_own_process_window(hwnd: isize) -> bool {
@@ -221,7 +252,7 @@ pub fn app_category(process_name: &str, title: &str) -> &'static str {
     let process = process_name.to_lowercase();
     let title_lower = title.to_lowercase();
 
-    // AI chat clients. Goetia and Cursor are AI-driven but used for coding, so
+    // AI chat clients. Goetia, Zeron and Cursor are AI-driven but used for coding, so
     // they live in the coding list below.
     let ai = [
         "claude.exe",
@@ -244,6 +275,7 @@ pub fn app_category(process_name: &str, title: &str) -> &'static str {
         "code.exe",
         "cursor.exe",
         "goetia.exe",
+        "zeron.exe",
         "code - insiders.exe",
         "windowsterminal.exe",
         "wt.exe",

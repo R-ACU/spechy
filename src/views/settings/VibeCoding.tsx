@@ -30,7 +30,7 @@ export default function VibeCoding() {
 
       <Group label="Extra apps">
         <div className="set-tags">
-          <p className="muted set-tags-hint">Process names that should count as coding, next to the built in list.</p>
+          <p className="muted set-tags-hint">Program names that should count as coding, next to the built in list (VS Code, Cursor, Zeron, terminals and more). Use the name from Task Manager, with or without .exe.</p>
           <div className="set-chips">
             {settings.vibeCodingApps.map((a) => (
               <span className="set-chip" key={a}>
@@ -43,7 +43,7 @@ export default function VibeCoding() {
           <input
             className="input"
             value={draft}
-            placeholder="Add a process name, e.g. alacritty"
+            placeholder="Add a program, e.g. obsidian"
             spellCheck={false}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); add(); } }}

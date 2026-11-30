@@ -31,7 +31,12 @@ export const defaultSettings: Settings = {
   dictationReminder: true,
   sounds: true,
   muteWhileDictating: false,
-  liveTranscript: true,
+  liveTranscript: false,
+  returnToStartWindow: true,
+  returnNoticeShown: false,
+  useScreenContext: true,
+  suggestWords: true,
+  clipboardHintCount: 0,
   vibeCoding: false,
   vibeCodingApps: [],
   providers: {

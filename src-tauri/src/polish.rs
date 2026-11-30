@@ -20,6 +20,8 @@ pub struct PolishContext<'a> {
     /// Command mode: apply this spoken instruction to `selection`.
     pub command_instruction: Option<&'a str>,
     pub selection: Option<&'a str>,
+    /// Names and terms read from the target window (`screen_context.rs`), may be empty.
+    pub screen_terms: &'a [String],
 }
 
 #[derive(Debug, Default, Clone)]
@@ -303,6 +305,20 @@ pub fn build_system_prompt(ctx: &PolishContext) -> String {
         p.push_str(&format!(
             "- Known vocabulary, spell these exactly and fix similar sounding words to them: {}\n",
             words.join(", ")
+        ));
+    }
+    let screen: Vec<&str> = ctx
+        .screen_terms
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| t.chars().any(char::is_alphabetic))
+        .take(crate::screen_context::MAX_TERMS)
+        .collect();
+    if !screen.is_empty() {
+        p.push_str(&format!(
+            "- Names and terms visible on the user's screen. When the speaker says one of them, spell it exactly like this; never add them otherwise: {}
+",
+            screen.join(", ")
         ));
     }
     let triggers: Vec<String> = ctx
@@ -697,6 +713,7 @@ mod tests {
             prompt_mode: false,
             command_instruction: None,
             selection: None,
+            screen_terms: &[],
         }
     }
 
@@ -1029,6 +1046,23 @@ mod tests {
         assert_eq!(rewrite_too_large(long, &four), None);
         let six = four.replacen("satz", "text", 1).replacen("liegt", "steht", 1);
         assert!(rewrite_too_large(long, &six).is_some());
+    }
+
+    #[test]
+    fn screen_terms_only_add_a_prompt_line_when_there_are_some() {
+        let settings = offline_settings();
+        let app = ForegroundApp::default();
+        let without = build_system_prompt(&ctx_for("hallo", &settings, &[], &[], &app));
+        assert!(!without.contains("visible on the user's screen"));
+        let terms = vec!["qwen3-coder".to_string(), "wispr-flow-2026-11.md".to_string(), "...".to_string()];
+        let mut ctx = ctx_for("hallo", &settings, &[], &[], &app);
+        ctx.screen_terms = &terms;
+        let with = build_system_prompt(&ctx);
+        assert!(with.contains("visible on the user's screen. When the speaker says one of them, spell it exactly like this; never add them otherwise: qwen3-coder, wispr-flow-2026-11.md
+"), "{with}");
+        // Everything else stays the same.
+        assert_eq!(with.replace("- Names and terms visible on the user's screen. When the speaker says one of them, spell it exactly like this; never add them otherwise: qwen3-coder, wispr-flow-2026-11.md
+", ""), without);
     }
 
     #[test]

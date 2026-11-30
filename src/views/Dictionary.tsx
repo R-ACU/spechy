@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowRight, ArrowUpDown, Info, Pencil, RefreshCw, Search, Sparkles, Star, Trash2, X } from "lucide-react";
-import { api, type DictionaryEntry } from "../lib/ipc";
+import { api, events, type DictionaryEntry, type DictionarySuggestion } from "../lib/ipc";
 import { t, useStore } from "../lib/store";
 import { MOCK, mockDictionary, safe } from "../lib/fallback";
 import { Button, Dialog, IconButton, Menu, Tabs, Toggle } from "../components/ui";
@@ -63,11 +63,40 @@ export default function Dictionary() {
   const [query, setQuery] = useState("");
   const [dialog, setDialog] = useState<{ open: boolean; entry: DictionaryEntry | null }>({ open: false, entry: null });
 
+  const [suggestions, setSuggestions] = useState<DictionarySuggestion[]>([]);
+
   const reload = useCallback(async () => {
     setItems(await safe(() => api.listDictionary(), MOCK ? mockDictionary : []));
+    setSuggestions(await safe(() => api.listDictionarySuggestions(), []));
   }, []);
 
   useEffect(() => { void reload(); }, [reload]);
+
+  // A word corrected right after a paste arrives while this page is open.
+  useEffect(() => {
+    let dead = false;
+    let un: (() => void) | undefined;
+    events.onDictionarySuggestions((list) => setSuggestions(list))
+      .then((f) => { if (dead) f(); else un = f; })
+      .catch(() => {});
+    return () => { dead = true; un?.(); };
+  }, []);
+
+  const acceptSuggestion = async (s: DictionarySuggestion) => {
+    setSuggestions((l) => l.filter((x) => x !== s));
+    try {
+      const added = await api.acceptDictionarySuggestion(s.misspelling, s.word);
+      setItems((l) => [added, ...l]);
+      toast({ kind: "success", message: "Word added" });
+    } catch {
+      toast({ kind: "error", message: "Could not save the word" });
+    }
+  };
+
+  const dismissSuggestion = (s: DictionarySuggestion) => {
+    setSuggestions((l) => l.filter((x) => x !== s));
+    api.dismissDictionarySuggestion(s.misspelling, s.word).catch(() => {});
+  };
 
   const shown = useMemo(() => {
     let list = items;
@@ -143,6 +172,25 @@ export default function Dictionary() {
           </>
         }
       />
+
+      {suggestions.length > 0 && (
+        <div className="suggest-card">
+          <div className="suggest-head">
+            <Sparkles size={15} className="learned" />
+            <span>Suggested from your edits</span>
+            <Info size={14} className="faint" aria-label="You changed these words right after Spechy pasted them. Add one and Spechy writes it your way next time." />
+          </div>
+          {suggestions.map((s) => (
+            <div key={`${s.misspelling} ${s.word}`} className="suggest-row">
+              <span className="pair"><span className="faint-strong">{s.misspelling}</span><ArrowRight size={16} className="pair-arrow" /><span>{s.word}</span></span>
+              <div className="suggest-actions">
+                <Button variant="secondary" size="sm" onClick={() => void acceptSuggestion(s)}>Add</Button>
+                <IconButton label="Dismiss" onClick={() => dismissSuggestion(s)}><X size={16} /></IconButton>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="list-card">
         {shown.length === 0 && <div className="empty">No words yet. Add one with the button above.</div>}

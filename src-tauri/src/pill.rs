@@ -40,6 +40,68 @@ pub enum DoneTag {
     Clipboard,
     /// The text is on the clipboard (no app to paste into).
     Copied,
+    /// Ctrl+V went to something that surely takes no text (a web page without a focused
+    /// field, a button, the desktop): the pill names the paste-last shortcut.
+    NotPasted,
+    /// The user pasted by hand right after a dictation: next time, say the clipboard
+    /// phrase. Comes back on its own after the pill is gone (`show_say_hint`).
+    SayClipboard,
+}
+
+impl DoneTag {
+    /// A sentence to act on rather than a status word: drawn as a readable hint.
+    fn is_hint(self) -> bool {
+        matches!(self, DoneTag::NotPasted | DoneTag::SayClipboard)
+    }
+}
+
+/// The clipboard phrase the SayClipboard badge names.
+static SAY_PHRASE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Show "NEXT TIME, SAY "<phrase>"" for a moment, also when the pill is already gone.
+pub fn show_say_hint(phrase: &str) {
+    if let Ok(mut p) = SAY_PHRASE.lock() {
+        *p = phrase.trim().to_string();
+    }
+    set_state(PillState::Done { tag: Some(DoneTag::SayClipboard) });
+    // A PASTED badge may still be up: same kind of state, so ask for a fresh layout and
+    // hide timer explicitly.
+    repaint();
+}
+
+/// Badge text for SayClipboard. A long phrase wraps (`wrap_hint`), it is not cut here.
+fn say_hint_text() -> String {
+    let phrase = SAY_PHRASE.lock().map(|p| p.clone()).unwrap_or_default();
+    format!("NEXT TIME, SAY \"{}\"", phrase.to_uppercase())
+}
+
+/// The paste-last shortcut the NotPasted badge names (`settings.hotkeys.paste_last`).
+static PASTE_KEY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Remember the paste-last shortcut before showing `DoneTag::NotPasted`.
+pub fn set_paste_key(key: &str) {
+    if let Ok(mut k) = PASTE_KEY.lock() {
+        *k = key.trim().to_string();
+    }
+}
+
+/// Badge text for NotPasted: "PRESS SHIFT+ALT+Z TO PASTE", or "NOT PASTED" without a shortcut.
+fn not_pasted_text() -> String {
+    let key = PASTE_KEY.lock().map(|k| k.clone()).unwrap_or_default();
+    if key.is_empty() {
+        "NOT PASTED".into()
+    } else {
+        format!("PRESS {} TO PASTE", key.to_uppercase())
+    }
+}
+
+/// How long a Done badge stays: a hint to act on needs time to be read.
+fn done_visible_ms(state: &PillState) -> u64 {
+    match state {
+        PillState::Done { tag: Some(DoneTag::NotPasted) } => NOT_PASTED_VISIBLE_MS,
+        PillState::Done { tag: Some(DoneTag::SayClipboard) } => SAY_HINT_VISIBLE_MS,
+        _ => DONE_VISIBLE_MS,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +173,14 @@ const TAG_GAP: f32 = 9.0;
 /// height of the capsule that closes around it.
 const DONE_PAD: f32 = 20.0;
 const DONE_HEIGHT: f32 = 36.0;
+/// Hints (NotPasted, SayClipboard) are sentences to read, not a status word: transcript
+/// font, the height of the recording pill, whole lines fading in, wrapped on whole words.
+/// Widest line in design units at the transcript size (about 40 capitals).
+const HINT_MAX_TEXT: f32 = 320.0;
+const HINT_MAX_LINES: usize = 3;
+/// Hint icon and the gap after it, at the transcript size.
+const HINT_ICON: f32 = 12.0;
+const HINT_GAP: f32 = 5.0;
 /// Live transcript and error text.
 const TEXT_FONT: f32 = 12.0;
 const LINE_HEIGHT: f32 = 17.0;
@@ -147,6 +217,10 @@ const MIN_SCALE_PERCENT: u32 = 40;
 const MAX_SCALE_PERCENT: u32 = 150;
 /// How long a Done with a tag stays on screen: long enough to read the tag.
 const DONE_VISIBLE_MS: u64 = 1400;
+/// The NotPasted hint stays longer.
+const NOT_PASTED_VISIBLE_MS: u64 = 4500;
+/// The spoken clipboard command hint.
+const SAY_HINT_VISIBLE_MS: u64 = 3000;
 
 // ------------------------------------------------------------------ colors
 
@@ -320,8 +394,15 @@ fn finish_done() -> bool {
     }
 }
 
-/// A Done that arrives after the pill is gone or already leaving is the tail
-/// of a finished dictation: it must not pop the pill back up.
+/// A Done that arrives after the pill is gone or already leaving is the tail of a
+/// finished dictation and must not pop the pill back up. The clipboard command hint is
+/// the exception: it comes after the dictation on purpose.
+fn is_stale_done(state: &PillState, on_screen: bool, leaving: bool) -> bool {
+    matches!(state, PillState::Done { .. })
+        && !matches!(state, PillState::Done { tag: Some(DoneTag::SayClipboard) })
+        && (!on_screen || leaving)
+}
+
 fn drop_stale_done() {
     if let Ok(mut guard) = state_cell().lock() {
         if matches!(*guard, PillState::Done { .. }) {
@@ -996,6 +1077,64 @@ fn badge_width(spec: &TagSpec, m: &Metrics, raster: &mut dyn TextRaster) -> f32 
     (GLYPH + GLYPH_GAP) * m.gk + raster.advance(Font::Tag, &spec.text) / m.s
 }
 
+/// A hint in lines no wider than `max` pixels (transcript font), broken on whole words;
+/// a word wider than a line is split. Beyond `HINT_MAX_LINES` the last line ends in an
+/// ellipsis, so a hint never runs out of the pill.
+fn wrap_hint(text: &str, max: f32, raster: &mut dyn TextRaster) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let joined = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if raster.advance(Font::Text, &joined) <= max {
+            current = joined;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        for c in word.chars() {
+            let mut next = current.clone();
+            next.push(c);
+            if !current.is_empty() && raster.advance(Font::Text, &next) > max {
+                lines.push(std::mem::replace(&mut current, c.to_string()));
+            } else {
+                current = next;
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.len() > HINT_MAX_LINES {
+        lines.truncate(HINT_MAX_LINES);
+        if let Some(last) = lines.last_mut() {
+            let mut kept = last.trim_end().to_string();
+            loop {
+                let candidate = format!("{}\u{2026}", kept.trim_end());
+                if kept.is_empty() || raster.advance(Font::Text, &candidate) <= max {
+                    *last = candidate;
+                    break;
+                }
+                kept.pop();
+            }
+        }
+    }
+    lines
+}
+
+/// Width of a hint (icon, gap, widest line) in design units.
+fn hint_width(lines: &[String], m: &Metrics, raster: &mut dyn TextRaster) -> f32 {
+    let widest = lines
+        .iter()
+        .map(|line| raster.advance(Font::Text, line))
+        .fold(0.0, f32::max);
+    (HINT_ICON + HINT_GAP) * m.tk + widest / m.s
+}
+
 /// Inline chip width in design units.
 fn chip_width(m: &Metrics, raster: &mut dyn TextRaster) -> f32 {
     (2.0 * CHIP_PAD + GLYPH + 3.0) * m.gk + raster.advance(Font::Tag, CHIP_TEXT) / m.s
@@ -1139,6 +1278,8 @@ struct Model {
     text: Option<TextModel>,
     error: Option<(String, bool)>,
     done_tag: Option<DoneTag>,
+    /// The wrapped lines of a hint badge (`DoneTag::is_hint`).
+    hint: Vec<String>,
     mode: PillMode,
 }
 
@@ -1177,6 +1318,7 @@ impl Model {
             text: None,
             error: None,
             done_tag: None,
+            hint: Vec::new(),
             mode: PillMode::Dictate,
         }
     }
@@ -1195,6 +1337,11 @@ impl Model {
             self.w.set(IDLE_WIDTH * APPEAR_FROM);
             self.row_h.set(IDLE_HEIGHT * APPEAR_FROM);
             self.lift.set(DROP);
+        }
+        if matches!(state, PillState::Done { .. }) && !self.shown && self.presence.v < 0.05 {
+            // A badge that comes up on its own (the clipboard command hint) has no
+            // meter to fold away: start folded.
+            self.done.set(1.0);
         }
         self.shown = shown;
 
@@ -1233,9 +1380,18 @@ impl Model {
 
         let spec = self.tag_spec();
         let spec_width = spec.as_ref().map(|spec| tag_width(spec, m, raster));
-        let badge = (look == Look::Done)
-            .then(|| self.done_spec())
-            .map(|spec| badge_width(&spec, m, raster));
+        let hint = look == Look::Done && self.done_tag.is_some_and(DoneTag::is_hint);
+        if hint {
+            let max = HINT_MAX_TEXT * m.tk * m.s;
+            self.hint = wrap_hint(&self.done_spec().text, max, raster);
+        }
+        let badge = (look == Look::Done).then(|| {
+            if hint {
+                hint_width(&self.hint, m, raster)
+            } else {
+                badge_width(&self.done_spec(), m, raster)
+            }
+        });
         let glyph = matches!(look, Look::Rec | Look::Process | Look::Error);
         let big = look != Look::Idle;
         // Room for the cancel glyph, a little meter and the tag: a long tag
@@ -1253,6 +1409,10 @@ impl Model {
             None => IDLE_WIDTH,
         };
         self.row_h.t = match look {
+            // A hint is as tall as the recording pill, plus a line per wrapped line.
+            Look::Done if hint => {
+                PILL_HEIGHT + (self.hint.len().max(1) - 1) as f32 * LINE_HEIGHT * m.tk
+            }
             Look::Done => DONE_HEIGHT,
             Look::Idle => IDLE_HEIGHT,
             _ => PILL_HEIGHT,
@@ -1305,6 +1465,8 @@ impl Model {
                 TagSpec::new("clipboard", "CLIPBOARD", Some(Glyph::ClipboardCheck), false)
             }
             Some(DoneTag::Copied) => TagSpec::new("copied", "COPIED", Some(Glyph::Clipboard), false),
+            Some(DoneTag::NotPasted) => TagSpec::new("not-pasted", &not_pasted_text(), Some(Glyph::Clipboard), false),
+            Some(DoneTag::SayClipboard) => TagSpec::new("say-clipboard", &say_hint_text(), Some(Glyph::Clipboard), false),
             _ => TagSpec::new("pasted", "PASTED", Some(Glyph::Check), false),
         }
     }
@@ -1366,16 +1528,20 @@ impl Model {
                 .replace(crate::polish::CLIP_TOKEN, &CHIP_CHAR.to_string())
         };
         let chars: Vec<char> = marked.chars().collect();
-        // Text the transcriber revised types in again from the first change.
-        let common = self
-            .live
-            .chars
-            .iter()
-            .zip(chars.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        self.live.typed = self.live.typed.min(common as f32);
-        self.live.chips.retain(|(index, _)| *index < common);
+        // The transcriber re-hears the whole window on every tick and often
+        // revises early words ("bei" becomes "Bei"). What is already on screen
+        // stays on screen and changes in place; only text beyond it types in.
+        // Retyping from the first change made the whole transcript animate
+        // again after a pause.
+        self.live.typed = self.live.typed.min(chars.len() as f32);
+        self.live.chips.retain(|(index, _)| chars.get(*index) == Some(&CHIP_CHAR));
+        // A chip that appears inside the shown part fades in where it lands.
+        let shown = self.live.typed.floor() as usize;
+        for (index, c) in chars.iter().enumerate().take(shown) {
+            if *c == CHIP_CHAR && !self.live.chips.iter().any(|(i, _)| *i == index) {
+                self.live.chips.push((index, self.clock));
+            }
+        }
         self.live.chars = chars;
         self.live.version += 1;
     }
@@ -1935,7 +2101,8 @@ fn geometry(model: &Model, m: &Metrics, width: i32, height: i32, bottom: i32) ->
         y,
         w,
         h,
-        r: lerp(model.row_h.v / 2.0, PANEL_RADIUS, k1) * s,
+        // A wrapped hint grows taller than the pill but keeps the pill's round ends.
+        r: lerp(model.row_h.v.min(PILL_HEIGHT) / 2.0, PANEL_RADIUS, k1) * s,
         row_top,
         cy: (row_top + model.row_h.v * s / 2.0).round(),
     }
@@ -2262,6 +2429,10 @@ fn draw_done(
         return;
     }
     let t = if model.look == Look::Done { model.phase_t } else { 9.0 };
+    if model.done_tag.is_some_and(DoneTag::is_hint) {
+        draw_hint(canvas, model, m, raster, g, alpha, t);
+        return;
+    }
     let spec = model.done_spec();
     let k = m.gk * m.s;
     let text_width = raster.advance(Font::Tag, &spec.text);
@@ -2316,6 +2487,89 @@ fn draw_done(
                 (base + rise) as i32 - mask.baseline,
                 CREAM,
                 0.85 * alpha * a,
+            );
+        }
+    }
+}
+
+/// A hint badge: the icon draws itself, then each line fades in and rises as one run
+/// (never letter by letter: a long sentence must be readable at once).
+fn draw_hint(
+    canvas: &mut Canvas,
+    model: &Model,
+    m: &Metrics,
+    raster: &mut dyn TextRaster,
+    g: &Geo,
+    alpha: f32,
+    t: f32,
+) {
+    let lines = &model.hint;
+    if lines.is_empty() {
+        return;
+    }
+    let k = m.tk * m.s;
+    let icon = HINT_ICON * k;
+    let gap = HINT_GAP * k;
+    let widest = lines
+        .iter()
+        .map(|line| raster.advance(Font::Text, line))
+        .fold(0.0, f32::max);
+    let x0 = (g.x + g.w / 2.0 - (icon + gap + widest) / 2.0).round();
+    let left = x0 + icon + gap;
+    let cap = raster
+        .mask(Font::Text, "H")
+        .and_then(|mask| {
+            (0..mask.height)
+                .find(|row| {
+                    let start = (row * mask.width) as usize;
+                    mask.coverage[start..start + mask.width as usize]
+                        .iter()
+                        .any(|&c| c > 96)
+                })
+                .map(|row| (mask.baseline - row) as f32)
+        })
+        .unwrap_or(m.text_px * 0.7);
+    let line_h = LINE_HEIGHT * k;
+    // Lines centered on the row; the icon sits on the first line.
+    let first_mid = g.cy - (lines.len() - 1) as f32 * line_h / 2.0;
+    let reduced = model.reduced;
+
+    let (draw, shown) = if reduced {
+        (1.0, smooth(t / 0.15))
+    } else {
+        let p = ease_out((t - 0.08) / 0.3);
+        (p, (p * 4.0).min(1.0))
+    };
+    draw_icon_part(
+        canvas,
+        Glyph::Clipboard,
+        x0,
+        (first_mid - icon / 2.0).round(),
+        icon,
+        k.max(1.0),
+        CREAM,
+        0.85 * alpha * shown,
+        draw,
+    );
+
+    for (index, line) in lines.iter().enumerate() {
+        let a = if reduced {
+            smooth(t / 0.15)
+        } else {
+            ease_out((t - 0.14 - index as f32 * 0.06) / 0.22)
+        };
+        if a <= 0.005 {
+            continue;
+        }
+        let rise = if reduced { 0.0 } else { (3.0 * (1.0 - a) * k).round() };
+        let base = (first_mid + index as f32 * line_h + cap / 2.0).round();
+        if let Some(mask) = raster.mask(Font::Text, line) {
+            canvas.blit_mask(
+                &mask,
+                left as i32 - mask.origin_x,
+                (base + rise) as i32 - mask.baseline,
+                CREAM,
+                0.88 * alpha * a,
             );
         }
     }
@@ -2739,6 +2993,33 @@ mod tests {
     }
 
     #[test]
+    fn revising_an_early_word_never_retypes_the_shown_text() {
+        let mut driver = Driver::new();
+        let mut raster = FakeRaster::new();
+        let rec = |text: &str| PillState::Recording {
+            level: 0.4,
+            live_text: text.into(),
+            mode: PillMode::Dictate,
+        };
+        let first = "bei speech habe ich gerade einen bug gefunden";
+        run(&mut driver, &rec(first), 2.0, &mut raster);
+        let shown = first.chars().count() as f32;
+        assert_eq!(driver.model.live.typed, shown);
+        // Whisper re-hears the window: first letter capitalized, a word swapped,
+        // more words at the end. The shown part changes in place, nothing retypes.
+        let revised = "Bei Speech hier habe ich gerade einen Bug gefunden und zwar";
+        run(&mut driver, &rec(revised), 0.02, &mut raster);
+        assert!(
+            driver.model.live.typed >= shown,
+            "shown text must stay shown, typed {} < {shown}",
+            driver.model.live.typed
+        );
+        // A shorter revision only clamps.
+        run(&mut driver, &rec("Bei Speech"), 0.02, &mut raster);
+        assert_eq!(driver.model.live.typed, "Bei Speech".chars().count() as f32);
+    }
+
+    #[test]
     fn spoken_clipboard_command_becomes_a_chip() {
         let mut driver = Driver::new();
         let mut raster = FakeRaster::new();
@@ -2790,6 +3071,64 @@ mod tests {
             driver.frame(&state, 1.0 / 60.0, 1.75, 0.55, (1, 1), &mut raster, &phrase);
         }
         assert!(driver.model.w.t > PILL_WIDTH, "the long retry tag widens the pill");
+    }
+
+    #[test]
+    fn hints_hold_their_whole_text_at_pill_height() {
+        let keys = ["Shift+Alt+Z", "Ctrl+Shift+Alt+F12", "Ctrl+Win+Alt+Shift+PageDown"];
+        let phrases = [
+            "paste clipboard",
+            "füge den inhalt der zwischenablage hier ein",
+            "a very long clipboard phrase that nobody would ever say out loud but someone \
+             typed it into the settings anyway and it goes on and on and on and on",
+        ];
+        let phrase = || String::new();
+        let mut cases: Vec<(DoneTag, String)> = Vec::new();
+        for key in keys {
+            cases.push((DoneTag::NotPasted, key.to_string()));
+        }
+        for p in phrases {
+            cases.push((DoneTag::SayClipboard, p.to_string()));
+        }
+        for (dpi, user) in [(1.75, 0.6), (1.75, 0.4), (1.0, 1.0), (1.25, 1.5), (3.0, 0.7)] {
+            for (tag, value) in &cases {
+                match tag {
+                    DoneTag::NotPasted => set_paste_key(value),
+                    _ => *SAY_PHRASE.lock().unwrap() = value.clone(),
+                }
+                let mut driver = Driver::new();
+                let mut raster = FakeRaster::new();
+                let state = PillState::Done { tag: Some(*tag) };
+                for _ in 0..90 {
+                    driver.frame(&state, 1.0 / 60.0, dpi, user, (1, 1), &mut raster, &phrase);
+                }
+                let m = Metrics::new(dpi, user);
+                let model = &driver.model;
+                let full = model.done_spec().text;
+                let lines = &model.hint;
+                let max = HINT_MAX_TEXT * m.tk * m.s;
+                assert!(!lines.is_empty() && lines.len() <= HINT_MAX_LINES, "{full}: {lines:?}");
+                for line in lines {
+                    assert!(raster.advance(Font::Text, line) <= max, "{line} is wider than a line");
+                }
+                let last_cut = lines.last().is_some_and(|l| l.ends_with('\u{2026}'));
+                if !last_cut {
+                    assert_eq!(lines.join(" "), full, "every word of the hint is shown");
+                } else {
+                    assert!(full.chars().count() > 120, "only an absurd phrase is cut: {full}");
+                }
+                // The pill is wide enough for icon, gap, widest line and its padding.
+                let widest = lines.iter().map(|l| raster.advance(Font::Text, l)).fold(0.0, f32::max);
+                let needed = (HINT_ICON + HINT_GAP) * m.tk * m.s + widest + 2.0 * DONE_PAD * m.s;
+                assert!(model.w.v * m.s + 1.0 >= needed, "{full}: {} < {needed}", model.w.v * m.s);
+                // As tall as the recording pill, text at least the transcript floor.
+                assert!(model.row_h.t >= PILL_HEIGHT);
+                assert!(m.text_px >= MIN_TEXT_DIP * dpi - 0.5);
+            }
+        }
+        // Back to the defaults for other tests.
+        set_paste_key("");
+        SAY_PHRASE.lock().unwrap().clear();
     }
 }
 
@@ -3029,7 +3368,7 @@ mod win {
 
         // Arm the hide timer exactly once per Done, drop it in every other state.
         if matches!(state, PillState::Done { .. }) {
-            SetTimer(hwnd, TIMER_HIDE, DONE_VISIBLE_MS as u32, None);
+            SetTimer(hwnd, TIMER_HIDE, done_visible_ms(&state) as u32, None);
         } else {
             let _ = KillTimer(hwnd, TIMER_HIDE);
         }
@@ -3038,7 +3377,7 @@ mod win {
             let pill = cell.borrow();
             (pill.driver.on_screen(), pill.driver.leaving())
         });
-        if matches!(state, PillState::Done { .. }) && (!on_screen || leaving) {
+        if is_stale_done(&state, on_screen, leaving) {
             let _ = KillTimer(hwnd, TIMER_HIDE);
             drop_stale_done();
             return;
@@ -3548,6 +3887,31 @@ mod win {
             }
         }
 
+        /// Pumps until the pill's shape has settled (width, row height and text lines;
+        /// the window shrinks only after that) and the window rect has not changed
+        /// for 150 ms, at most `max_ms`.
+        unsafe fn pump_until_still(hwnd: HWND, max_ms: u64) -> RECT {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(max_ms);
+            let mut last = RECT::default();
+            let mut still = 0;
+            loop {
+                pump_for(50);
+                let mut now = RECT::default();
+                GetWindowRect(hwnd, &mut now).unwrap();
+                let same = (now.left, now.top, now.right, now.bottom)
+                    == (last.left, last.top, last.right, last.bottom);
+                let settled = PILL.with(|cell| {
+                    let model = &cell.borrow().driver.model;
+                    model.w.settled() && model.row_h.settled() && model.lines.settled()
+                });
+                still = if same && settled { still + 50 } else { 0 };
+                last = now;
+                if still >= 150 || std::time::Instant::now() >= until {
+                    return last;
+                }
+            }
+        }
+
         unsafe fn above(first: HWND, second: HWND) -> bool {
             let mut cursor = GetWindow(second, GW_HWNDPREV);
             for _ in 0..256 {
@@ -3598,11 +3962,15 @@ mod win {
                         retry: true,
                     },
                 ] {
+                    let name = format!("{state:?}");
                     *state_cell().lock().unwrap() = state;
                     apply_state(pill.0);
-                    pump_for(400);
-                    let mut before = RECT::default();
-                    GetWindowRect(pill.0, &mut before).unwrap();
+                    // The halftone pill keeps its window at the largest size of an
+                    // animation and shrinks it only once the shape has settled, so a
+                    // fixed short wait can measure a frame of a transition (Processing
+                    // after a live transcript: the text fades out, then the surface sinks).
+                    // The repair must not move or resize a pill at rest.
+                    let before = pump_until_still(pill.0, 3000);
                     SetWindowPos(
                         competitor.0,
                         HWND_TOPMOST,
@@ -3628,7 +3996,8 @@ mod win {
                     GetWindowRect(pill.0, &mut after).unwrap();
                     assert_eq!(
                         (before.left, before.top, before.right, before.bottom),
-                        (after.left, after.top, after.right, after.bottom)
+                        (after.left, after.top, after.right, after.bottom),
+                        "repair must not move or resize the pill ({name})"
                     );
                 }
                 // Also recover if an external tool removes the topmost style.
@@ -3712,6 +4081,112 @@ mod win {
             (zw as u32, zh as u32, out)
         }
 
+        /// The pill size the user set (`pillScale` in the app's settings.json, read
+        /// only), or 55 % when there is none.
+        fn configured_scale() -> f32 {
+            let path = std::env::var("APPDATA")
+                .map(|dir| std::path::PathBuf::from(dir).join("com.remo.spechy").join("settings.json"));
+            path.ok()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|value| value.get("pillScale").and_then(|v| v.as_u64()))
+                .map(|percent| percent.clamp(MIN_SCALE_PERCENT as u64, MAX_SCALE_PERCENT as u64) as f32 / 100.0)
+                .unwrap_or(0.55)
+        }
+
+        /// One sheet at 175 % DPI and the configured pill size: the recording pill,
+        /// PASTED and both hints with short and long shortcuts and phrases, settled,
+        /// on a dark and a light background. `hints-compare.png`.
+        fn hint_comparison(directory: &std::path::Path) {
+            let dpi = 1.75;
+            let user = configured_scale();
+            let phrase = || "paste clipboard".to_string();
+            let mut raster = GdiRaster::new().unwrap();
+            let mut shots: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+            let mut settle = |prepare: &dyn Fn(), state: PillState, light: bool| {
+                prepare();
+                let mut driver = Driver::new();
+                let dt = 1.0 / 60.0;
+                let mut info = None;
+                // A hint comes after recording and processing, like in the app.
+                for (s, seconds) in [
+                    (PillState::Recording { level: 0.0, live_text: String::new(), mode: PillMode::Dictate }, 1.0),
+                    (PillState::Processing, 0.5),
+                    (state.clone(), 2.0),
+                ] {
+                    if matches!(state, PillState::Recording { .. }) && !matches!(s, PillState::Recording { .. }) {
+                        break;
+                    }
+                    for i in 0..(seconds / dt) as usize {
+                        let mut s = s.clone();
+                        if let PillState::Recording { level, .. } = &mut s {
+                            *level = speak(i as f32 * dt, 1.7);
+                        }
+                        info = Some(driver.frame(&s, dt, dpi, user, (1, 1), &mut raster, &phrase));
+                    }
+                }
+                let info = info.unwrap();
+                let wall = |x: i32, y: i32| {
+                    if !light {
+                        [0x17u8, 0x18, 0x1b]
+                    } else if y % 9 < 3 && (x / 7) % 6 != 5 {
+                        [0x8a, 0x86, 0x80]
+                    } else {
+                        [0xf1, 0xee, 0xe8]
+                    }
+                };
+                shots.push(on_background(driver.pixels(), info.width, info.height, &wall, 1));
+            };
+            let key = |k: &'static str| move || set_paste_key(k);
+            let say = |p: &'static str| move || *SAY_PHRASE.lock().unwrap() = p.to_string();
+            let none = || {};
+            let done = |tag| PillState::Done { tag: Some(tag) };
+            let rec = PillState::Recording { level: 0.0, live_text: String::new(), mode: PillMode::Dictate };
+            for light in [false, true] {
+                settle(&none, rec.clone(), light);
+                settle(&none, done(DoneTag::Pasted), light);
+                settle(&key("Shift+Alt+Z"), done(DoneTag::NotPasted), light);
+                settle(&say("paste clipboard"), done(DoneTag::SayClipboard), light);
+                settle(&key("Ctrl+Shift+Alt+F12"), done(DoneTag::NotPasted), light);
+                settle(&say("füge den inhalt der zwischenablage hier ein"), done(DoneTag::SayClipboard), light);
+                settle(
+                    &say("a very long clipboard phrase that nobody would say out loud but someone typed it into the settings anyway and it goes on and on and on"),
+                    done(DoneTag::SayClipboard),
+                    light,
+                );
+            }
+            // Two rows (dark, light), the shots side by side, bottoms aligned.
+            let per_row = shots.len() / 2;
+            let gap = 12u32;
+            let rows: Vec<&[(u32, u32, Vec<u8>)]> = shots.chunks(per_row).collect();
+            let width = rows
+                .iter()
+                .map(|row| row.iter().map(|s| s.0 + gap).sum::<u32>() + gap)
+                .max()
+                .unwrap();
+            let row_h: Vec<u32> = rows.iter().map(|row| row.iter().map(|s| s.1).max().unwrap()).collect();
+            let height = row_h.iter().map(|h| h + gap).sum::<u32>() + gap;
+            let mut sheet = vec![0x40u8; (width * height * 4) as usize];
+            let mut top = gap;
+            for (row, h) in rows.iter().zip(&row_h) {
+                let mut left = gap;
+                for (w, sh, rgba) in row.iter() {
+                    let y0 = top + h - sh;
+                    for y in 0..*sh {
+                        let from = (y * w * 4) as usize;
+                        let to = (((y0 + y) * width + left) * 4) as usize;
+                        sheet[to..to + (*w * 4) as usize].copy_from_slice(&rgba[from..from + (*w * 4) as usize]);
+                    }
+                    left += w + gap;
+                }
+                top += h + gap;
+            }
+            let path = directory.join("hints-compare.png");
+            write_png(&path, width, height, &sheet);
+            println!("hint comparison at 175 % DPI, pill size {:.0} %: {}", user * 100.0, path.display());
+            set_paste_key("Shift+Alt+Z");
+        }
+
         /// Renders every pill state with the real GDI text but without a
         /// window (no microphone, nothing on screen), following the mockup's
         /// script frame by frame, and writes PNGs per size:
@@ -3734,6 +4209,7 @@ mod win {
                 ("remo-light", 1.75, 0.55, 1),
                 ("x3", 3.0, 1.0, 1),
             ];
+            hint_comparison(&directory);
             let dark = |_: i32, _: i32| [0x17u8, 0x18, 0x1b];
             // A light document: every few rows a line of grey "text".
             let light = |x: i32, y: i32| {
@@ -3831,6 +4307,41 @@ mod win {
                     0.6,
                     &silent,
                     Some("07-clipboard-pasted"),
+                );
+
+                // Run 2b: Ctrl+V went nowhere; the pill names the paste-last shortcut.
+                let mut driver = Driver::new();
+                set_paste_key("Shift+Alt+Z");
+                shoot(&mut driver, &rec("", PillMode::Dictate), 1.4, &speech, None);
+                shoot(&mut driver, &PillState::Processing, 0.6, &silent, None);
+                shoot(
+                    &mut driver,
+                    &PillState::Done { tag: Some(DoneTag::NotPasted) },
+                    1.2,
+                    &silent,
+                    Some("07b-not-pasted"),
+                );
+
+                // Run 2c: the user pasted by hand right after; the pill comes back from
+                // hidden with the spoken clipboard command.
+                let mut driver = Driver::new();
+                if let Ok(mut p) = SAY_PHRASE.lock() {
+                    *p = "paste clipboard".into();
+                }
+                shoot(&mut driver, &PillState::Hidden, 0.3, &silent, None);
+                shoot(
+                    &mut driver,
+                    &PillState::Done { tag: Some(DoneTag::SayClipboard) },
+                    0.12,
+                    &silent,
+                    Some("07c-say-clipboard-0.12"),
+                );
+                shoot(
+                    &mut driver,
+                    &PillState::Done { tag: Some(DoneTag::SayClipboard) },
+                    1.2,
+                    &silent,
+                    Some("07d-say-clipboard"),
                 );
 
                 // Run 3: a retryable error.
@@ -4265,9 +4776,9 @@ mod linux {
         }
     }
 
-    fn arm_hide_timer() {
+    fn arm_hide_timer(ms: u64) {
         cancel_hide_timer();
-        let id = glib::timeout_add_local_once(Duration::from_millis(DONE_VISIBLE_MS), || {
+        let id = glib::timeout_add_local_once(Duration::from_millis(ms), || {
             // Fired: the source is gone, only forget its id.
             HIDE_TIMER.with(|cell| cell.borrow_mut().take());
             if finish_done() {
@@ -4316,13 +4827,13 @@ mod linux {
 
         // Arm the hide timer exactly once per Done, drop it in every other state.
         if matches!(state, PillState::Done { .. }) {
-            arm_hide_timer();
+            arm_hide_timer(done_visible_ms(&state));
         } else {
             cancel_hide_timer();
         }
 
         let (on_screen, leaving) = driver_flags();
-        if matches!(state, PillState::Done { .. }) && (!on_screen || leaving) {
+        if is_stale_done(&state, on_screen, leaving) {
             cancel_hide_timer();
             drop_stale_done();
             return;

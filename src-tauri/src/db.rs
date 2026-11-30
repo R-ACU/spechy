@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use rusqlite::{params, Connection};
 
 use crate::model::{
-    new_id, now_ms, AppStat, DayStat, DictationMode, DictionaryEntry, HistoryEntry, HistoryPage, Snippet, Stats,
+    new_id, now_ms, AppStat, DayStat, DictationMode, DictionaryEntry, DictionarySuggestion, HistoryEntry, HistoryPage, Snippet, Stats,
     Transform, WordStat,
 };
 
@@ -108,6 +108,13 @@ fn init_schema(c: &Connection) -> Result<(), String> {
             starred INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL,
             uses INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS dictionary_suggestions (
+            misspelling TEXT NOT NULL,
+            word TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            dismissed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (misspelling, word)
          );
          CREATE TABLE IF NOT EXISTS snippets (
             id TEXT PRIMARY KEY,
@@ -358,6 +365,77 @@ pub fn delete_dictionary(id: &str) -> Result<(), String> {
     let c = conn()?;
     c.execute("DELETE FROM dictionary WHERE id = ?1", params![id])
         .map_err(|e| format!("Could not delete the dictionary entry: {e}"))?;
+    Ok(())
+}
+
+// ---------- Dictionary suggestions ----------
+// A word the user corrected right after a paste (`screen_context.rs`). Only the word pair
+// is kept, nothing else of the field. Dismissed pairs stay as a marker so they never
+// come back; open ones are capped.
+
+/// Most open suggestions kept; the oldest go first.
+const MAX_SUGGESTIONS: i64 = 20;
+
+/// Store a suggestion. False when it is not new: already in the dictionary, already
+/// suggested, or dismissed before.
+pub fn add_dictionary_suggestion(misspelling: &str, word: &str) -> Result<bool, String> {
+    add_suggestion_with(&*conn()?, misspelling, word)
+}
+
+fn add_suggestion_with(c: &Connection, misspelling: &str, word: &str) -> Result<bool, String> {
+    let known: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM dictionary WHERE word = ?1 COLLATE NOCASE AND (misspelling = '' OR misspelling = ?2 COLLATE NOCASE)",
+            params![word, misspelling],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("Could not read the dictionary: {e}"))?;
+    if known > 0 {
+        return Ok(false);
+    }
+    let added = c
+        .execute(
+            "INSERT OR IGNORE INTO dictionary_suggestions (misspelling, word, created_at) VALUES (?1, ?2, ?3)",
+            params![misspelling, word, now_ms()],
+        )
+        .map_err(|e| format!("Could not save the suggestion: {e}"))?;
+    c.execute(
+        "DELETE FROM dictionary_suggestions WHERE dismissed = 0 AND rowid NOT IN
+         (SELECT rowid FROM dictionary_suggestions WHERE dismissed = 0 ORDER BY created_at DESC LIMIT ?1)",
+        params![MAX_SUGGESTIONS],
+    )
+    .map_err(|e| format!("Could not trim the suggestions: {e}"))?;
+    Ok(added > 0)
+}
+
+/// Open suggestions, newest first.
+pub fn list_dictionary_suggestions() -> Result<Vec<DictionarySuggestion>, String> {
+    list_suggestions_with(&*conn()?)
+}
+
+fn list_suggestions_with(c: &Connection) -> Result<Vec<DictionarySuggestion>, String> {
+    let mut stmt = c
+        .prepare("SELECT misspelling, word, created_at FROM dictionary_suggestions WHERE dismissed = 0 ORDER BY created_at DESC")
+        .map_err(|e| format!("Could not read the suggestions: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| Ok(DictionarySuggestion { misspelling: r.get(0)?, word: r.get(1)?, created_at: r.get(2)? }))
+        .map_err(|e| format!("Could not read the suggestions: {e}"))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Accepted: the suggestion goes away (the dictionary entry is added by the caller).
+/// Dismissed: it stays as a marker so the same pair is never offered again.
+pub fn close_dictionary_suggestion(misspelling: &str, word: &str, dismissed: bool) -> Result<(), String> {
+    close_suggestion_with(&*conn()?, misspelling, word, dismissed)
+}
+
+fn close_suggestion_with(c: &Connection, misspelling: &str, word: &str, dismissed: bool) -> Result<(), String> {
+    let sql = if dismissed {
+        "UPDATE dictionary_suggestions SET dismissed = 1 WHERE misspelling = ?1 AND word = ?2"
+    } else {
+        "DELETE FROM dictionary_suggestions WHERE misspelling = ?1 AND word = ?2"
+    };
+    c.execute(sql, params![misspelling, word]).map_err(|e| format!("Could not update the suggestion: {e}"))?;
     Ok(())
 }
 
@@ -753,6 +831,32 @@ mod tests {
             params![id, created_at, text, app, duration, words],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn dictionary_suggestions_are_new_once_and_dismissed_for_good() {
+        let c = memory_db();
+        assert!(add_suggestion_with(&c, "Spechi", "Spechy").unwrap());
+        assert!(!add_suggestion_with(&c, "Spechi", "Spechy").unwrap(), "already suggested");
+        assert_eq!(list_suggestions_with(&c).unwrap().len(), 1);
+        close_suggestion_with(&c, "Spechi", "Spechy", true).unwrap();
+        assert!(list_suggestions_with(&c).unwrap().is_empty());
+        assert!(!add_suggestion_with(&c, "Spechi", "Spechy").unwrap(), "dismissed stays dismissed");
+        // A word already in the dictionary is no suggestion.
+        c.execute(
+            "INSERT INTO dictionary (id, word, misspelling, created_at) VALUES ('1', 'Remo', '', 0)",
+            [],
+        )
+        .unwrap();
+        assert!(!add_suggestion_with(&c, "Reemo", "remo").unwrap());
+        // Accepted ones disappear; open ones are capped.
+        assert!(add_suggestion_with(&c, "Anah", "Anna").unwrap());
+        close_suggestion_with(&c, "Anah", "Anna", false).unwrap();
+        assert!(list_suggestions_with(&c).unwrap().is_empty());
+        for i in 0..30 {
+            add_suggestion_with(&c, &format!("w{i}"), &format!("word{i}")).unwrap();
+        }
+        assert_eq!(list_suggestions_with(&c).unwrap().len(), MAX_SUGGESTIONS as usize);
     }
 
     #[test]

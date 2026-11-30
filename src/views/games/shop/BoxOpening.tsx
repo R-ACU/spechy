@@ -1,16 +1,15 @@
 // The casino opening of a title box. Presentation only: the roll happened in the backend
 // (economy_open_box) before the show starts, and the show just builds suspense around it.
-//   1. charge: the parcel rattles harder while a local glow climbs through the rarity colours up
-//      to the real rarity and stops there (never above it, no rarity word before the reveal).
-//   2. open: the parcel tears (bag) or flips its flaps (boxes), a beam and rays in that colour.
-//   3. reel: one deceleration curve that ends exactly on the winning card, in its left part; then the
+//   No parcel stage before the reel: a rattling glow in the rarity colour gave the result away
+//   before the roll, so the show starts directly with the reel.
+//   1. reel: one deceleration curve that ends exactly on the winning card, in its left part; then the
 //      reel glides on to centre that same card (never onto another one). The bait is only the
 //      neighbours: a legendary right before the win (the reel crawls past it just before it stops)
 //      and a high card right after it. Ticks rise in pitch while the reel slows, a heartbeat slows down.
-//   4. celebrate in proportion to the rarity; duplicates fly their refund to the coin chip.
+//   2. celebrate in proportion to the rarity; duplicates fly their refund to the coin chip.
 // Click anywhere outside the buttons to skip. Reduced motion shows the result directly.
-// No full-screen flash anywhere: the overlay only blurs, all light stays local to the parcel or card.
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+// No full-screen flash anywhere: the overlay only blurs, all light stays local to the card.
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Check, Sparkles } from "lucide-react";
 import type { BoxId, BoxOpening as Opening, TitleRarity } from "../../../lib/ipc";
 import { economySnapshot, equipItem, fmtCoins, holdBalance, openBox, setEconomyState } from "../../../lib/economy";
@@ -18,7 +17,6 @@ import { useStore } from "../../../lib/store";
 import { Coin } from "../economy/Coin";
 import { flyCoins } from "../economy/flyCoins";
 import { configureSfx } from "../economy/sfx";
-import { openParcel, parcelHtml, PARCEL_TRIM } from "./parcels";
 import { openSfx as sfx } from "./openSfx";
 import { BOX_INFO, pickTitle, RARITIES, RARITY_NAME, REFUND, rollShown } from "./titles";
 
@@ -44,9 +42,6 @@ export default function BoxOpening({ boxId, onClose, onAgain }: Props) {
   const closing = useRef(false);
   // One backend roll per mount, even when React runs the effect twice (StrictMode in dev).
   const roll = useRef<Promise<Opening> | null>(null);
-  // Built once: parcelHtml makes fresh clip-path ids on every call, so a new string per render made
-  // React swap the SVG mid show and the tear played on a detached copy (the parcel only "popped").
-  const pkgHtml = useMemo(() => parcelHtml(boxId, 170), [boxId]);
 
   useEffect(() => {
     const root = rootRef.current!;
@@ -136,44 +131,11 @@ export default function BoxOpening({ boxId, onClose, onAgain }: Props) {
 
       const rar = opening.rarity, title = opening.title;
       const R = Math.random, ri = RARITIES.indexOf(rar);
-      // The glow climbs grey, blue, purple, gold, but only up to the real rarity, and rests there.
-      const steps: number[] = [];
-      for (let i = 0; i <= ri; i++) steps.push(i);
+      // Straight into the reel: no parcel stage before it, so nothing hints at the rarity
+      // before the roll has stopped.
+      if (!gx.skip) sfx.whoosh();
 
-      // 1. charge (1.6 s)
-      const wrap = $(".gx-boxwrap"), pkg = wrap.querySelector<HTMLElement>(".pkg")!;
-      const pips = Array.from(root.querySelectorAll<HTMLElement>(".gx-pips i"));
-      const SHAKE = 1600;
-      if (!gx.skip) sfx.rattle(SHAKE / 1000);
-      A(pkg, [0, -1, 1, -2, 2, -3, 3, -4, 4, -6, 6, -3, 0].map((r, i) => ({ transform: `rotate(${r}deg) translateY(${-i * 0.5}px) scale(${1 + i * 0.006})` })), { duration: SHAKE, easing: "ease-in" });
-      requestAnimationFrame(() => wrap.classList.add("glow"));
-      const per = Math.min(280, (SHAKE - 450) / Math.max(1, steps.length - 1));
-      for (let k = 0; k < steps.length && !gx.skip; k++) {
-        const s = steps[k];
-        wrap.style.setProperty("--gc", `var(--rarity-${RARITIES[s]})`);
-        wrap.classList.toggle("hot", s === 3);
-        pips.forEach((p, j) => p.classList.toggle("on", j <= s));
-        sfx.climb(s);
-        if (s === 3) sfx.tease();
-        await wait(k === steps.length - 1 ? SHAKE - per * (steps.length - 1) : per);
-      }
-      // 2. open (0.9 s)
-      if (!gx.skip) {
-        sfx.pop();
-        A($(".gx-beam"), [{ opacity: 0, transform: "scaleY(.2)" }, { opacity: 0.3 + ri * 0.1, transform: "scaleY(1)" }, { opacity: 0, transform: "scaleY(1.1)" }], { duration: 900, easing: "ease-out" });
-        A($(".gx-rays"), [{ opacity: 0 }, { opacity: 0.5 + ri * 0.17 }, { opacity: 0 }], { duration: 1000 });
-        const cr = pkg.getBoundingClientRect();
-        burst(cr.left + cr.width / 2, cr.top + cr.height * 0.3, PARCEL_TRIM[boxId], 14 + ri * 12, ri === 3);
-        await Promise.race([openParcel(pkg, boxId, { shake: false }), wait(800)]);
-        await wait(180);
-        if (!gx.skip) sfx.whoosh();
-      }
-      await finished(A(wrap, [{ transform: "scale(1)", opacity: 1 }, { transform: "scale(1.3)", opacity: 0 }], { duration: 240, easing: "ease-in", fill: "forwards" }));
-      if (gx.dead) return;
-      wrap.getAnimations().forEach((a) => a.cancel());
-      wrap.style.display = "none";
-
-      // 3. the reel (about 4 to 5 s)
+      // 1. the reel (about 4 to 5 s)
       const N = 60, WIN = 52;
       const has = (r: TitleRarity) => info.odds.some(([x]) => x === r);
       // A different title of rarity r than the win (a bait card never shows the won title).
@@ -231,7 +193,7 @@ export default function BoxOpening({ boxId, onClose, onAgain }: Props) {
       running = false;
       if (gx.dead) return;
 
-      // 4. land: the win is known, the marker steps aside and the reel glides the card to the centre
+      // 2. land: the win is known, the marker steps aside and the reel glides the card to the centre
       const win = track.children[WIN] as HTMLElement;
       win.classList.add("win");
       A(marker, [{ opacity: 1 }, { opacity: 0 }], { duration: 250, fill: "forwards" });
@@ -247,7 +209,7 @@ export default function BoxOpening({ boxId, onClose, onAgain }: Props) {
       track.dataset.rest = "1";
       if (gx.dead) return;
 
-      // 5. celebrate in proportion to the rarity, around the centred card
+      // 3. celebrate in proportion to the rarity, around the centred card
       const wr = win.getBoundingClientRect();
       burst(wr.left + wr.width / 2, wr.top + wr.height / 2, rc(rar), [10, 24, 46, 80][ri], ri === 3);
       if (ri >= 2 && !reduce) pulse(win, rc(rar), ri === 3 ? 3 : 2, 900);
@@ -328,13 +290,6 @@ export default function BoxOpening({ boxId, onClose, onAgain }: Props) {
       tabIndex={-1}
     >
       <div className="gx-top">{info.tier} box: {info.name}</div>
-      <div className="gx-boxwrap">
-        <div className="gx-glow" />
-        <div className="gx-rays">{Array.from({ length: 18 }, (_, i) => <i key={i} style={{ transform: `rotate(${i * 20}deg)` }} />)}</div>
-        <div className="gx-beam" />
-        <div className="gx-pkg" dangerouslySetInnerHTML={{ __html: pkgHtml }} />
-        <div className="gx-pips">{RARITIES.map((r) => <i key={r} style={{ "--pc": `var(--rarity-${r})` } as CSSProperties} />)}</div>
-      </div>
       <div className="gx-reel">
         <div className="gx-track" />
         <div className="gx-shade l" />

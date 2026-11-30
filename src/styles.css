@@ -480,6 +480,11 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 .snippet-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .snippet-builtin-icon { flex: none; color: var(--text-3); }
 .learned { color: var(--warn); flex: none; }
+/* Dictionary: words the user corrected right after a paste, offered, never added on their own. */
+.suggest-card { background: var(--surface-2); border-radius: var(--radius-lg); padding: 14px 24px 8px; margin-bottom: 16px; }
+.suggest-head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--text-2); margin-bottom: 4px; }
+.suggest-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 48px; border-top: 1px solid var(--border); }
+.suggest-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .row-actions { display: flex; align-items: center; gap: 2px; flex: none; opacity: 0; transition: opacity 140ms var(--ease); }
 .list-row:hover .row-actions, .row-actions:focus-within { opacity: 1; }
 

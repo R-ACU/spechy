@@ -2,6 +2,7 @@
 // import.meta.env.DEV, and the backend commands refuse to work in release builds. No coin
 // balance here on purpose: the balance only appears inside Games.
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { displayedBalance, economyDev, economySnapshot, holdBalance, loadEconomy, useEconomy } from "../../lib/economy";
 import { holdRankWatch, markRankSeen, showRankUp } from "../games/rank/rankHost";
 import type { BoxId } from "../../lib/ipc";
@@ -84,6 +85,11 @@ export default function Developer() {
           ) : (
             <Button variant="danger" size="sm" onClick={() => setConfirmReset(true)}>Reset</Button>
           )}
+        </Row>
+      </Group>
+      <Group label="Notices">
+        <Row label="Return notice" sub="Opens the one-time notice bottom right, without the once-only check.">
+          <Button variant="secondary" size="sm" onClick={() => void run(() => invoke("notice_dev_show"), "")}>Show</Button>
         </Row>
       </Group>
       <p className="set-row-sub muted dev-note">Only in development builds. None of this exists in a release build.</p>

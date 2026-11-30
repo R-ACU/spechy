@@ -118,7 +118,7 @@
 .sp-side h4:first-child { margin-top: 0; }
 .sp-muted { font-size: 12px; color: var(--text-3); font-weight: 400; }
 .sp-week, .sp-streak { display: flex; flex-direction: column; gap: 2px; font-size: 13px; color: var(--text-2); }
-.sp-week b { display: inline-flex; align-items: center; gap: 7px; font-size: 22px; color: var(--text); font-variant-numeric: tabular-nums; }
+.sp-week > b { display: inline-flex; align-items: center; gap: 7px; font-size: 22px; color: var(--text); font-variant-numeric: tabular-nums; }
 .sp-streak b { font-size: 22px; color: var(--text); font-variant-numeric: tabular-nums; margin-right: 4px; }
 .sp-streak { flex-direction: row; flex-wrap: wrap; align-items: baseline; }
 .sp-streak .sp-muted { flex-basis: 100%; margin-top: 2px; }
@@ -168,25 +168,6 @@
 .gx[data-box="mythic"] { --bc: var(--rarity-legendary); }
 .gx-top { font-size: 13px; font-weight: 700; letter-spacing: .28em; text-transform: uppercase; color: var(--bc); margin-bottom: 40px; }
 
-@property --gc { syntax: "<color>"; inherits: true; initial-value: #b8b8b8; }
-.gx-boxwrap { --gc: var(--rarity-common); position: relative; height: 240px; width: 300px; display: grid; place-items: center; transition: --gc 260ms ease; }
-.gx-pkg { position: relative; line-height: 0; }
-.gx-glow {
-  position: absolute; width: 200px; height: 200px; border-radius: 50%; pointer-events: none; opacity: 0; transform: scale(.85);
-  background: color-mix(in srgb, var(--gc) 45%, transparent);
-  box-shadow: 0 0 0 40px color-mix(in srgb, var(--gc) 22%, transparent), 0 0 0 80px color-mix(in srgb, var(--gc) 10%, transparent);
-  transition: opacity 420ms ease, transform 420ms ease;
-}
-.gx-boxwrap.glow .gx-glow { opacity: 1; transform: scale(1); }
-.gx-boxwrap.glow.hot .gx-glow { transform: scale(1.12); }
-.gx-rays { position: absolute; width: 560px; height: 560px; opacity: 0; animation: gx-spin 14s linear infinite; pointer-events: none; }
-.gx-rays i { position: absolute; left: 50%; top: 50%; width: 4px; height: 280px; margin-left: -2px; transform-origin: 50% 0; background: var(--gc); opacity: .2; border-radius: 3px; display: block; }
-@keyframes gx-spin { to { rotate: 360deg; } }
-.gx-beam { position: absolute; left: 50%; bottom: 50%; width: 120px; height: 420px; margin-left: -60px; background: var(--gc); opacity: 0; border-radius: 60px 60px 0 0; filter: blur(18px); pointer-events: none; transform-origin: 50% 100%; }
-.gx-pips { position: absolute; bottom: 24px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; }
-.gx-pips i { display: block; width: 28px; height: 4px; border-radius: 99px; background: color-mix(in srgb, var(--text) 13%, transparent); transition: background 180ms ease, box-shadow 180ms ease; }
-.gx-pips i.on { background: var(--pc); box-shadow: 0 0 8px color-mix(in srgb, var(--pc) 55%, transparent); }
-
 .gx-reel {
   position: relative; width: min(920px, calc(100vw - 64px)); height: 150px; overflow: hidden; border-radius: 16px; display: none;
   background: color-mix(in srgb, var(--surface) 80%, transparent); border: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
@@ -225,8 +206,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .gx, .sp-preview-bar { animation: none; }
-  .gx-rays { animation: none; }
-  .gx-result, .gx-actions, .gx-boxwrap, .gx-glow, .gx-card, .sp-box-prev .pkg, .sp-cats button, .sp-card { transition: none; }
+  .gx-result, .gx-actions, .gx-card, .sp-box-prev .pkg, .sp-cats button, .sp-card { transition: none; }
   .sp-box:hover .sp-box-prev .pkg { transform: none; }
 }
 .sp-prev-pill .sp-skin-cv { object-fit: contain; }

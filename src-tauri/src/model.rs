@@ -13,6 +13,7 @@ pub const EV_NAVIGATE: &str = "spechy://navigate"; // payload: String (view id, 
 pub const EV_MIC_LEVEL: &str = "spechy://mic-level"; // payload: f32 (0.0..1.0, microphone preview only)
 pub const EV_SCRATCHPAD: &str = "spechy://scratchpad"; // payload: String (full scratchpad text after a dictation landed there)
 pub const EV_FAILED_CHANGED: &str = "spechy://failed-changed"; // payload: Vec<FailedDictation>, newest first
+pub const EV_DICTIONARY_SUGGESTIONS: &str = "spechy://dictionary-suggestions"; // payload: Vec<DictionarySuggestion>
 pub const EV_INSERT_TEXT: &str = "spechy://insert-text"; // payload: { text: String }, a dictation for a text field in Spechy's own window
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -366,6 +367,19 @@ pub struct Settings {
     /// Mute other apps (music, videos) while the microphone records.
     pub mute_while_dictating: bool,
     pub live_transcript: bool,
+    /// Paste into the window where the dictation started, even if the user switched
+    /// windows meanwhile. Off: paste into whatever window is in front when it is done.
+    pub return_to_start_window: bool,
+    /// The one-time notice about returning to the start window was shown.
+    pub return_notice_shown: bool,
+    /// Read names and file names from the target window at dictation start (Windows UI
+    /// Automation) and send them as spelling hints with the dictation. Never stored.
+    pub use_screen_context: bool,
+    /// After a paste, watch the field for about 20 s: a single corrected word is offered
+    /// as a dictionary entry (never added on its own). Windows only.
+    pub suggest_words: bool,
+    /// How often the pill said "next time, say <clipboard phrase>" after a manual Ctrl+V.
+    pub clipboard_hint_count: u32,
     /// Code mode in terminals/IDEs: technical terms, no prose reformatting.
     pub vibe_coding: bool,
     /// Extra process names (lowercase, e.g. "code.exe") treated as coding apps.
@@ -398,7 +412,12 @@ impl Default for Settings {
             dictation_reminder: true,
             sounds: true,
             mute_while_dictating: false,
-            live_transcript: true,
+            live_transcript: false,
+            return_to_start_window: true,
+            return_notice_shown: false,
+            use_screen_context: true,
+            suggest_words: true,
+            clipboard_hint_count: 0,
             vibe_coding: true,
             vibe_coding_apps: vec![],
             providers: Providers::default(),
@@ -472,6 +491,17 @@ pub struct DictionaryEntry {
     pub starred: bool,
     pub created_at: i64,
     pub uses: i64,
+}
+
+/// A word the user corrected right after a paste, offered for the dictionary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DictionarySuggestion {
+    /// What Spechy wrote.
+    pub misspelling: String,
+    /// What the user changed it to.
+    pub word: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -581,5 +611,15 @@ mod tests {
         settings.primary_language = String::new();
         settings.dictation_languages.clear();
         assert_eq!(settings.spoken_language(), None);
+    }
+
+    #[test]
+    fn settings_with_removed_fields_still_load() {
+        // `style.fixCorrections` existed briefly (spoken self-correction, removed again).
+        let raw = r#"{"userName":"x","style":{"defaultTone":"casual","keepFillers":true,"fixCorrections":true}}"#;
+        let s: Settings = serde_json::from_str(raw).expect("old settings.json must load");
+        assert_eq!(s.user_name, "x");
+        assert_eq!(s.style.default_tone, "casual");
+        assert!(s.style.keep_fillers);
     }
 }

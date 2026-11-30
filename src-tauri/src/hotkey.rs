@@ -37,6 +37,10 @@ pub enum HotkeyEvent {
     PromptUp,
     Escape,
     PasteLast,
+    /// A key while a field is being watched for corrected words (`screen_context`).
+    Typed,
+    /// The user pressed Ctrl+V by hand right after Spechy pasted.
+    UserPaste,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -178,6 +182,13 @@ static SUSPENDED_UNTIL: AtomicU64 = AtomicU64::new(0);
 const SUSPEND_MAX_MS: u64 = 120_000;
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// `screen_context` watches a field for corrected words: report typing.
+static WATCH_KEYS: AtomicBool = AtomicBool::new(false);
+/// `now_ms()` of the last paste Spechy did (0 = none, or no hint wanted).
+static DELIVERED_MS: AtomicU64 = AtomicU64::new(0);
+/// A manual Ctrl+V this soon after Spechy pasted counts as "pasted something extra".
+const PASTE_HINT_WINDOW_MS: u64 = 2000;
+
 /// Published by the hook for the worker and the pipeline.
 static PTT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PTT_HELD: AtomicBool = AtomicBool::new(false);
@@ -229,6 +240,17 @@ pub fn set_hands_free_running(running: bool) {
     HANDS_FREE_RUNNING.store(running, Ordering::SeqCst);
 }
 
+/// Report every real key press as `HotkeyEvent::Typed` while `on` (a field watch runs).
+pub fn set_watch_keys(on: bool) {
+    WATCH_KEYS.store(on, Ordering::SeqCst);
+}
+
+/// Spechy just pasted a dictation: a manual Ctrl+V within `PASTE_HINT_WINDOW_MS` sends
+/// `HotkeyEvent::UserPaste` (once). `false` forgets it (a new dictation started).
+pub fn mark_delivered(on: bool) {
+    DELIVERED_MS.store(if on { now_ms() } else { 0 }, Ordering::SeqCst);
+}
+
 /// True while one of the hold chords (push-to-talk, command, prompt) is down.
 /// The pipeline's watchdog ends a held dictation once this stays false.
 pub fn hold_active() -> bool {
@@ -253,6 +275,10 @@ enum Message {
     PromptDown,
     PromptUp,
     Escape,
+    /// A real key press while `Env::watch_keys`.
+    Typed,
+    /// Ctrl+V by hand within `PASTE_HINT_WINDOW_MS` after Spechy pasted.
+    UserPaste,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +328,10 @@ struct Env {
     active: bool,
     hands_free_running: bool,
     suspended: bool,
+    /// A field watch wants to hear about typing.
+    watch_keys: bool,
+    /// `now_ms` of Spechy's last paste, 0 = none.
+    delivered_ms: u64,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -331,6 +361,8 @@ struct Engine {
     paste_latch: bool,
     /// The current Win press drove one of our chords; its release gets the mask.
     win_engaged: bool,
+    /// `delivered_ms` of the paste a manual Ctrl+V was already reported for.
+    user_paste_for: u64,
 }
 
 impl Engine {
@@ -403,6 +435,24 @@ impl Engine {
         let mut d = Decision::default();
         if env.suspended {
             return d;
+        }
+        if !is_modifier(vk) {
+            if env.watch_keys {
+                d.messages.push(Message::Typed);
+            }
+            // Ctrl+V by hand right after Spechy pasted (links after a dictation): once
+            // per paste. Never swallowed, the app gets its Ctrl+V.
+            let ctrl_only = self.held(VK_CTRL_ANY) && !self.held(VK_ALT_ANY) && !self.held(VK_WIN_ANY);
+            if vk == b'V' as u16
+                && !repeat
+                && ctrl_only
+                && env.delivered_ms != 0
+                && self.user_paste_for != env.delivered_ms
+                && env.now_ms.saturating_sub(env.delivered_ms) <= PASTE_HINT_WINDOW_MS
+            {
+                self.user_paste_for = env.delivered_ms;
+                d.messages.push(Message::UserPaste);
+            }
         }
         let chords = self.chords.clone();
 
@@ -607,6 +657,8 @@ fn current_env() -> Env {
         active: ACTIVE.load(Ordering::SeqCst),
         hands_free_running: HANDS_FREE_RUNNING.load(Ordering::SeqCst),
         suspended: suspended_at(now),
+        watch_keys: WATCH_KEYS.load(Ordering::Relaxed),
+        delivered_ms: DELIVERED_MS.load(Ordering::Relaxed),
     }
 }
 
@@ -747,8 +799,13 @@ fn spawn_worker(on_event: impl Fn(HotkeyEvent) + Send + 'static) {
 
     thread::spawn(move || {
         for message in receiver {
-            log::info!("hotkey: {message:?}");
+            // Typing is reported only while a field watch runs; not worth a log line each.
+            if message != Message::Typed {
+                log::info!("hotkey: {message:?}");
+            }
             match message {
+                Message::Typed => on_event(HotkeyEvent::Typed),
+                Message::UserPaste => on_event(HotkeyEvent::UserPaste),
                 Message::PasteLast => on_event(HotkeyEvent::PasteLast),
                 Message::PttSubmit => on_event(HotkeyEvent::PttDown),
                 Message::PttPending(generation) => {
@@ -1201,9 +1258,83 @@ mod tests {
                     Message::PromptDown => "prompt",
                     Message::PromptUp => "prompt-up",
                     Message::Escape => "escape",
+                    Message::Typed => "typed",
+                    Message::UserPaste => "user-paste",
                 })
                 .collect()
         }
+    }
+
+    const V: u16 = b'V' as u16;
+
+    /// Ctrl+V by the user at `after_ms` past Spechy's paste.
+    fn user_ctrl_v(rig: &mut Rig, after_ms: u64) -> Vec<&'static str> {
+        rig.env.now_ms = rig.env.delivered_ms + after_ms - 40; // two events of 20 ms
+        rig.down(CTRL);
+        let d = rig.down(V);
+        assert!(!d.swallow, "the app always gets its Ctrl+V");
+        rig.up(V);
+        rig.up(CTRL);
+        rig.names()
+    }
+
+    #[test]
+    fn a_manual_ctrl_v_right_after_a_paste_is_reported_once() {
+        let mut rig = Rig::new();
+        rig.env.delivered_ms = 5000;
+        assert_eq!(user_ctrl_v(&mut rig, 1900), ["user-paste"], "1.9 s after the paste");
+        assert!(user_ctrl_v(&mut rig, 1950).is_empty(), "a second time for the same dictation");
+        // The next dictation may report again, but not after the window.
+        rig.env.delivered_ms = 20_000;
+        assert!(user_ctrl_v(&mut rig, 2500).is_empty(), "2.5 s is too late");
+        rig.env.delivered_ms = 40_000;
+        assert_eq!(user_ctrl_v(&mut rig, 300), ["user-paste"]);
+        // No paste marked: nothing.
+        rig.env.delivered_ms = 0;
+        rig.env.now_ms = 60_000;
+        rig.down(CTRL);
+        rig.down(V);
+        rig.up(V);
+        rig.up(CTRL);
+        assert!(rig.names().is_empty());
+    }
+
+    #[test]
+    fn spechys_own_ctrl_v_is_never_reported() {
+        let mut rig = Rig::new();
+        rig.env.delivered_ms = 5000;
+        rig.env.now_ms = 5100;
+        rig.event(CTRL, true, true);
+        rig.event(V, true, true);
+        rig.event(V, false, true);
+        rig.event(CTRL, false, true);
+        assert!(rig.names().is_empty());
+        // Ctrl+Alt+V and a plain V are no manual paste either.
+        rig.down(CTRL);
+        rig.down(ALT);
+        rig.down(V);
+        rig.up(V);
+        rig.up(ALT);
+        rig.up(CTRL);
+        rig.down(V);
+        rig.up(V);
+        assert!(rig.names().is_empty());
+    }
+
+    #[test]
+    fn typing_is_reported_only_while_a_field_is_watched() {
+        let mut rig = Rig::new();
+        rig.down(D);
+        rig.up(D);
+        assert!(rig.names().is_empty());
+        rig.env.watch_keys = true;
+        rig.down(SHIFT);
+        rig.down(D);
+        rig.up(D);
+        rig.up(SHIFT);
+        assert_eq!(rig.names(), ["typed"], "modifiers alone are no typing");
+        rig.event(D, true, true);
+        assert!(rig.names().is_empty(), "own keys are no typing");
     }
 
     #[test]
