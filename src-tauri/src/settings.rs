@@ -93,7 +93,9 @@ pub fn apply_side_effects(s: &Settings) {
         paste_last: s.hotkeys.paste_last.clone(),
     });
     crate::pill::set_always_visible(s.show_pill_always);
+    crate::screen_context::set_enabled(s.use_screen_context);
     crate::pill::set_scale(s.pill_scale);
+    crate::pill::set_style(crate::pill::PillStyle::from_id(&s.pill_style));
     if let Err(e) = crate::autostart::set_enabled(s.launch_at_login) {
         log::warn!("autostart could not be updated: {e}");
     }

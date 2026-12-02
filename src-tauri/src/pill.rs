@@ -4,15 +4,16 @@
 //! fields, text as coverage masks from the system text renderer. So every edge
 //! is anti-aliased and every part can fade on its own.
 //!
-//! Look ("halftone meter"): a translucent ink capsule with a cream hairline.
-//! The body is a halftone level meter, 7 rows of tiny cream dots on a 4 px grid
-//! with every second column lit; the newest level sits in the middle and
-//! travels outward. Left a thin X in a hairline ring (cancel); a plain
-//! dictation has no tag, command, prompt forge, WRITING and CLICK TO RETRY name
-//! themselves in a small mono tag at the right end. When the text landed, the
-//! dots fold into the middle, the pill closes around a centered badge (PASTED,
-//! CLIPBOARD, COPIED) whose icon draws itself and whose letters rise in. The
-//! live transcript grows the same surface upward and types itself in.
+//! Looks (`PillStyle`): Halftone (`pill/halftone.rs`) is a translucent ink
+//! capsule whose body is a halftone level meter, 7 rows of tiny cream dots on a
+//! 4 px grid; silence is one thin row, the newest level sits in the middle and
+//! travels outward. Line (`pill/line.rs`) is a short quiet oscilloscope trace.
+//! Both have no cancel glyph (Escape cancels, a click stops) and show words as a
+//! state of the whole pill (`pill/words.rs`): Writing, Command, Prompt forge,
+//! Pasted and friends fold the meter away, the pill closes around icon plus
+//! word; hints are sentences with real key caps. Classic (`pill/classic.rs`) is
+//! the pill of 0.1.18 with its buttons and side tag. The live transcript grows
+//! the same surface upward and types itself in.
 //!
 //! Motion is continuous: a state change only moves targets, and every frame the
 //! values ease toward them (`Model`). `Driver` turns the model into a frame; the
@@ -146,15 +147,6 @@ const IDLE_HEIGHT: f32 = 26.0;
 const APPEAR_FROM: f32 = 0.9;
 /// Appearing rises this far into place, leaving sinks by it.
 const DROP: f32 = 4.0;
-/// Right end of the tag to the right end of the pill.
-const EDGE: f32 = 13.0;
-/// Center of the cancel glyph from the left end, its hairline ring and size.
-const CANCEL_X: f32 = 21.0;
-const RING_RADIUS: f32 = 8.5;
-const CANCEL_SIZE: f32 = 12.0;
-/// Meter left limit and lattice origin without the cancel glyph.
-const IDLE_LEFT: f32 = 12.0;
-const IDLE_ANCHOR: f32 = 15.0;
 /// Every second 4 px column is lit (8 px pitch), 7 rows on a 4 px grid.
 const PITCH: f32 = 8.0;
 const CELL: f32 = 4.0;
@@ -181,6 +173,8 @@ const HINT_MAX_LINES: usize = 3;
 /// Hint icon and the gap after it, at the transcript size.
 const HINT_ICON: f32 = 12.0;
 const HINT_GAP: f32 = 5.0;
+/// Key cap labels in whole-pill hints.
+const KEY_FONT: f32 = 10.0;
 /// Live transcript and error text.
 const TEXT_FONT: f32 = 12.0;
 const LINE_HEIGHT: f32 = 17.0;
@@ -230,6 +224,283 @@ const BODY_ALPHA: f32 = 0.85;
 const CREAM: [f32; 3] = [0.9294, 0.9098, 0.8667]; // #ede8dd
 const MUTED: [f32; 3] = [0.5216, 0.5020, 0.4627]; // #858076
 const RED: [f32; 3] = [0.9098, 0.4549, 0.4078]; // #e87468
+
+// ------------------------------------------------------------------ styles
+// The pill has several looks. All of them share the state logic (`Model`: tweens,
+// live text, tags, badges, hints, clicks); a style only decides how a frame is
+// drawn (`Renderer`). A new style: a variant in `PillStyle` plus its row in
+// `PillStyle::ALL`, `id`, `name`, `line` and `renderer`, and a `Renderer` impl
+// (usually its own file under `pill/`, like `pill/classic.rs`).
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillStyle {
+    /// Ink capsule with a halftone dot meter (the default since 0.1.19).
+    Halftone,
+    /// The pill of 0.1.18 and before: dark glass, X button, ten dots, check button.
+    Classic,
+    /// A short quiet trace like an oscilloscope; into a word it pulls into the middle.
+    Line,
+}
+
+impl PillStyle {
+    /// Every style in the order the settings cards show them.
+    pub const ALL: [PillStyle; 3] = [PillStyle::Classic, PillStyle::Halftone, PillStyle::Line];
+
+    /// Stored in settings.json as `pillStyle`.
+    pub fn id(self) -> &'static str {
+        match self {
+            PillStyle::Halftone => "halftone",
+            PillStyle::Classic => "classic",
+            PillStyle::Line => "line",
+        }
+    }
+
+    /// Unknown or empty ids (older settings files) fall back to Halftone.
+    pub fn from_id(id: &str) -> PillStyle {
+        PillStyle::ALL
+            .into_iter()
+            .find(|style| style.id() == id.trim())
+            .unwrap_or(PillStyle::Halftone)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PillStyle::Halftone => "Halftone",
+            PillStyle::Classic => "Classic",
+            PillStyle::Line => "Line",
+        }
+    }
+
+    /// One line for the settings card.
+    pub fn line(self) -> &'static str {
+        match self {
+            PillStyle::Halftone => "Ink capsule with a halftone dot meter.",
+            PillStyle::Classic => "The original glass pill with cancel and done buttons.",
+            PillStyle::Line => "A quiet line that pulls together into the word.",
+        }
+    }
+
+    fn renderer(self) -> &'static dyn Renderer {
+        match self {
+            PillStyle::Halftone => &halftone::HalftoneRenderer,
+            PillStyle::Classic => &classic::ClassicRenderer,
+            PillStyle::Line => &line::LineRenderer,
+        }
+    }
+
+    fn index(self) -> u8 {
+        PillStyle::ALL.iter().position(|s| *s == self).unwrap_or(0) as u8
+    }
+}
+
+mod classic;
+mod halftone;
+mod line;
+mod words;
+
+/// The active style as its index in `PillStyle::ALL`.
+static STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+fn current_style() -> PillStyle {
+    PillStyle::ALL
+        .get(STYLE.load(Ordering::Relaxed) as usize)
+        .copied()
+        .unwrap_or(PillStyle::Halftone)
+}
+
+/// Switches the look; a pill on screen redraws in the new style right away.
+pub fn set_style(style: PillStyle) {
+    if STYLE.swap(style.index(), Ordering::SeqCst) != style.index() {
+        repaint();
+    }
+}
+
+/// Colors the shared parts (text, tags, badges, hints, chip) are drawn in.
+#[derive(Debug, Clone, Copy)]
+struct Palette {
+    /// Text, tag labels, badges, icons.
+    fg: [f32; 3],
+    /// The "your audio is saved" note.
+    muted: [f32; 3],
+    /// Error tags.
+    error: [f32; 3],
+    /// Opacity of the hairline around tags.
+    line: f32,
+}
+
+const HALFTONE_PALETTE: Palette = Palette {
+    fg: CREAM,
+    muted: MUTED,
+    error: RED,
+    line: 0.22,
+};
+
+/// How one style draws a frame. Sizes, motion and text layout come from the
+/// shared `Model`; everything here is in window pixels unless noted.
+trait Renderer: Sync {
+    fn palette(&self) -> Palette;
+
+    /// Transparent pixels around the shape (room for a shadow), physical pixels.
+    fn margin(&self, s: f32) -> i32;
+
+    /// Design units the row keeps free left of the meter and right of the tag
+    /// in this look (sizes the pill so a long tag never covers the meter).
+    fn row_ends(&self, m: &Metrics, look: Look) -> (f32, f32);
+
+    /// Widest the pill grows for a live transcript, design units (a fixed-width
+    /// style returns `PILL_WIDTH`).
+    fn live_max_width(&self) -> f32 {
+        PILL_WIDTH
+    }
+
+    /// Hints stay on one line up to this width (design units at the transcript
+    /// size), then wrap on words; the pill then shrinks to the longest line.
+    fn hint_max_text(&self) -> f32 {
+        HINT_MAX_TEXT
+    }
+
+    /// Words and hints take the whole pill (`pill/words.rs`): no cancel glyph, no
+    /// side tag; Writing, Command, Prompt forge and the done words fold the meter
+    /// away, hints and errors are sentences with key caps. False: the classic
+    /// side tag, uppercase badges and hint text.
+    fn whole_pill(&self) -> bool {
+        false
+    }
+
+    /// How a whole-pill word comes in.
+    fn word_motion(&self) -> words::Motion {
+        words::Motion::Rise
+    }
+
+    /// Width of the "still working" mark after "Writing", design units.
+    fn writing_width(&self) -> f32 {
+        0.0
+    }
+
+    /// Draws the "still working" mark with its left edge at `x`, centered on `cy`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_writing(&self, _canvas: &mut Canvas, _model: &Model, _m: &Metrics, _x: f32, _cy: f32, _alpha: f32) {}
+
+    /// Corner radius in design units; `capsule` is the shared default (round
+    /// ends, a transcript panel rounds less).
+    fn radius(&self, _model: &Model, capsule: f32) -> f32 {
+        capsule
+    }
+
+    /// Extra key for the cached body: the body is redrawn when it changes.
+    fn body_key(&self, _model: &Model) -> i32 {
+        0
+    }
+
+    fn draw_body(&self, canvas: &mut Canvas, model: &Model, g: &Geo, m: &Metrics);
+
+    /// Everything on top of the body; returns the clickable parts.
+    fn compose(
+        &self,
+        canvas: &mut Canvas,
+        model: &Model,
+        m: &Metrics,
+        raster: &mut dyn TextRaster,
+        g: &Geo,
+        cap: f32,
+    ) -> HitAreas;
+}
+
+// ------------------------------------------------------------------ preview
+// Settings > Pill shows the real pill while the size slider moves or a style is
+// picked: the recording look with a made-up level, no microphone. It ends on its
+// own after `hold`; a short-lived watcher thread exists only while it runs.
+
+static PREVIEW: AtomicBool = AtomicBool::new(false);
+static PREVIEW_WATCH: AtomicBool = AtomicBool::new(false);
+
+fn preview_deadline() -> &'static Mutex<Option<std::time::Instant>> {
+    static DEADLINE: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    DEADLINE.get_or_init(|| Mutex::new(None))
+}
+
+/// True while the settings preview owns the pill.
+pub fn preview_active() -> bool {
+    PREVIEW.load(Ordering::SeqCst)
+}
+
+/// Shows the preview pill for `hold_ms` from now (again: extends it). Does nothing
+/// while a dictation has the pill (recording, writing, a badge or an error).
+pub fn preview_show(hold_ms: u64) {
+    let free = matches!(current_state(), PillState::Hidden | PillState::Idle) || preview_active();
+    if !free {
+        return;
+    }
+    if let Ok(mut deadline) = preview_deadline().lock() {
+        *deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(hold_ms));
+    }
+    if !PREVIEW.swap(true, Ordering::SeqCst) {
+        put_state(PillState::Recording {
+            level: 0.0,
+            live_text: String::new(),
+            mode: PillMode::Dictate,
+        });
+    }
+    ensure_preview_watch();
+}
+
+/// Ends the preview now; the pill leaves (or goes back to idle). The saved size
+/// and style come back, so an unsaved slider position never sticks.
+pub fn preview_end() {
+    let ended = match state_cell().lock() {
+        Ok(mut guard) => {
+            // Under the state lock: a dictation that just took over cleared the flag first.
+            let was = PREVIEW.swap(false, Ordering::SeqCst);
+            if was {
+                *guard = leave_state();
+            }
+            was
+        }
+        Err(_) => false,
+    };
+    if ended {
+        let settings = crate::settings::current();
+        set_scale(settings.pill_scale);
+        set_style(PillStyle::from_id(&settings.pill_style));
+        repaint();
+    }
+}
+
+fn ensure_preview_watch() {
+    if PREVIEW_WATCH.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if !preview_active() {
+                break;
+            }
+            let due = preview_deadline()
+                .lock()
+                .map(|d| d.map_or(true, |at| std::time::Instant::now() >= at))
+                .unwrap_or(true);
+            if due {
+                preview_end();
+                break;
+            }
+        }
+        PREVIEW_WATCH.store(false, Ordering::SeqCst);
+        // A preview that started while this thread was leaving needs a watcher too.
+        if preview_active() {
+            ensure_preview_watch();
+        }
+    });
+}
+
+/// A made-up speech level for the preview: phrases with pauses, syllables inside.
+fn demo_level(t: f32) -> f32 {
+    let phase = t % 3.2;
+    let gate = smooth((phase - 0.15) / 0.15) * smooth((2.5 - phase) / 0.2);
+    let word = 0.45 + 0.55 * noise(t * 2.1 + 5.3);
+    let syllable = 0.3 + 0.7 * noise(t * 7.3 + 13.0);
+    gate * (word * syllable).powf(0.55)
+}
 
 // ------------------------------------------------------------------ skins
 // Pill skins from the shop (equip slot "pill"). A skin only tints the level
@@ -423,7 +694,8 @@ struct HitAreas {
     /// The cancel glyph: center and radius.
     cancel: Option<(f32, f32, f32)>,
     /// While recording, a click anywhere on the pill but the X stops the
-    /// dictation (the old confirm button): x, y, width, height.
+    /// dictation (the old confirm button): x, y, width, height. On an error
+    /// that cannot be retried the same area dismisses it.
     confirm: Option<(f32, f32, f32, f32)>,
 }
 
@@ -463,6 +735,10 @@ fn click_target(x: f32, y: f32) -> Click {
         .is_some_and(|(rx, ry, rw, rh)| x >= rx && x <= rx + rw && y >= ry && y <= ry + rh);
     if on_confirm && matches!(state, PillState::Recording { .. }) {
         return Click::Confirm;
+    }
+    // Styles without an X: a click on an error that cannot be retried dismisses it.
+    if on_confirm && matches!(state, PillState::Error { retry: false, .. }) {
+        return Click::Dismiss;
     }
     Click::Nothing
 }
@@ -732,17 +1008,6 @@ impl<'a> Canvas<'a> {
         );
     }
 
-    fn ring(&mut self, cx: f32, cy: f32, radius: f32, width: f32, color: [f32; 3], alpha: f32) {
-        let half = width / 2.0;
-        let reach = radius + width;
-        self.fill_sdf(
-            (cx - reach, cy - reach, cx + reach, cy + reach),
-            color,
-            alpha,
-            move |px, py| ((px - cx).hypot(py - cy) - radius).abs() - half,
-        );
-    }
-
     fn rect(&mut self, x: f32, y: f32, width: f32, height: f32, color: [f32; 3], alpha: f32) {
         let (cx, cy) = (x + width / 2.0, y + height / 2.0);
         let (hw, hh) = (width / 2.0, height / 2.0);
@@ -815,6 +1080,59 @@ impl<'a> Canvas<'a> {
         );
     }
 
+    /// A long open polyline (the Line style's trace) as one stroke. `stroke`
+    /// tests every piece at every pixel of the whole box, too slow for a hundred
+    /// pieces; here each piece only touches its own box and the coverage is the
+    /// maximum over the pieces, so joints are not blended twice.
+    fn polyline(&mut self, points: &[(f32, f32)], width: f32, color: [f32; 3], alpha: f32) {
+        if points.len() < 2 || alpha <= 0.0 {
+            return;
+        }
+        let half = width / 2.0;
+        let reach = half + 1.0;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &(x, y) in points {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        let bx0 = ((x0 - reach).floor() as i32).max(self.clip.0);
+        let by0 = ((y0 - reach).floor() as i32).max(self.clip.1);
+        let bx1 = ((x1 + reach).ceil() as i32).min(self.clip.2 - 1);
+        let by1 = ((y1 + reach).ceil() as i32).min(self.clip.3 - 1);
+        if bx1 < bx0 || by1 < by0 {
+            return;
+        }
+        let bw = (bx1 - bx0 + 1) as usize;
+        let mut coverage = vec![0f32; bw * (by1 - by0 + 1) as usize];
+        for pair in points.windows(2) {
+            let segment = Seg::Line(pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+            let sx0 = ((pair[0].0.min(pair[1].0) - reach).floor() as i32).max(bx0);
+            let sx1 = ((pair[0].0.max(pair[1].0) + reach).ceil() as i32).min(bx1);
+            let sy0 = ((pair[0].1.min(pair[1].1) - reach).floor() as i32).max(by0);
+            let sy1 = ((pair[0].1.max(pair[1].1) + reach).ceil() as i32).min(by1);
+            for y in sy0..=sy1 {
+                for x in sx0..=sx1 {
+                    let d = segment_distance(&segment, x as f32 + 0.5, y as f32 + 0.5);
+                    let c = (0.5 - (d - half)).clamp(0.0, 1.0);
+                    let cell = &mut coverage[(y - by0) as usize * bw + (x - bx0) as usize];
+                    if c > *cell {
+                        *cell = c;
+                    }
+                }
+            }
+        }
+        for y in by0..=by1 {
+            for x in bx0..=bx1 {
+                let c = coverage[(y - by0) as usize * bw + (x - bx0) as usize];
+                if c > 0.0 {
+                    self.blend(x, y, color, c * alpha);
+                }
+            }
+        }
+    }
+
     /// Draws a text mask in one color; `x`, `y` is the mask's top left.
     fn blit_mask(&mut self, mask: &Mask, x: i32, y: i32, color: [f32; 3], alpha: f32) {
         if alpha <= 0.003 {
@@ -846,15 +1164,23 @@ fn fade(pixels: &mut [u8], opacity: f32) {
 
 // ------------------------------------------------------------------ icons
 // Lucide icons (ISC license) translated into lines and arcs on their 24 unit
-// grid: x, check, clipboard, clipboard-check and rotate-ccw.
+// grid: check, clipboard, clipboard-check, rotate-ccw, clipboard-x, copy,
+// terminal, wand-sparkles, pen-line, circle-alert and mic. Tiny corner arcs
+// (radius about 1) are straight lines; nobody sees them at 13 px.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Glyph {
-    Cancel,
     Check,
     Clipboard,
     ClipboardCheck,
     Retry,
+    ClipboardX,
+    Copy,
+    Terminal,
+    Wand,
+    Pen,
+    Alert,
+    Mic,
 }
 
 fn icon_segments(glyph: Glyph) -> Vec<Seg> {
@@ -885,7 +1211,6 @@ fn icon_segments(glyph: Glyph) -> Vec<Seg> {
         ]
     };
     match glyph {
-        Glyph::Cancel => vec![Line(18.0, 6.0, 6.0, 18.0), Line(6.0, 6.0, 18.0, 18.0)],
         // Short stroke first, so the drawn-in check moves like a hand.
         Glyph::Check => vec![Line(4.0, 12.0, 9.0, 17.0), Line(9.0, 17.0, 20.0, 6.0)],
         Glyph::Clipboard => clipboard(),
@@ -901,6 +1226,81 @@ fn icon_segments(glyph: Glyph) -> Vec<Seg> {
             Line(5.26, 5.74, 3.0, 8.0),
             Line(3.0, 3.0, 3.0, 8.0),
             Line(3.0, 8.0, 8.0, 8.0),
+        ],
+        Glyph::ClipboardX => {
+            let mut segments = clipboard();
+            segments.push(Line(15.0, 11.0, 9.0, 17.0));
+            segments.push(Line(9.0, 11.0, 15.0, 17.0));
+            segments
+        }
+        Glyph::Copy => vec![
+            // The back sheet: M4 16 c... V4 ... h10 ... 2 2.
+            Arc(4.0, 14.0, 2.0, 90.0 * DEG, quarter),
+            Line(2.0, 14.0, 2.0, 4.0),
+            Arc(4.0, 4.0, 2.0, 180.0 * DEG, quarter),
+            Line(4.0, 2.0, 14.0, 2.0),
+            Arc(14.0, 4.0, 2.0, 270.0 * DEG, quarter),
+            // The front sheet: rect 8,8 14x14 radius 2.
+            Line(10.0, 8.0, 20.0, 8.0),
+            Arc(20.0, 10.0, 2.0, 270.0 * DEG, quarter),
+            Line(22.0, 10.0, 22.0, 20.0),
+            Arc(20.0, 20.0, 2.0, 0.0, quarter),
+            Line(20.0, 22.0, 10.0, 22.0),
+            Arc(10.0, 20.0, 2.0, 90.0 * DEG, quarter),
+            Line(8.0, 20.0, 8.0, 10.0),
+            Arc(10.0, 10.0, 2.0, 180.0 * DEG, quarter),
+        ],
+        Glyph::Terminal => vec![
+            Line(4.0, 5.0, 10.0, 11.0),
+            Line(10.0, 11.0, 4.0, 17.0),
+            Line(12.0, 19.0, 20.0, 19.0),
+        ],
+        Glyph::Wand => vec![
+            // The wand: a long rounded bar from top right to bottom left.
+            Line(21.64, 3.64, 20.36, 2.36),
+            Arc(19.5, 3.211, 1.21, 224.7 * DEG, 90.6 * DEG),
+            Line(18.64, 2.36, 2.36, 18.64),
+            Arc(3.211, 19.5, 1.21, 134.7 * DEG, 90.6 * DEG),
+            Line(2.36, 20.36, 3.64, 21.64),
+            Arc(4.5, 20.803, 1.2, 44.2 * DEG, 91.6 * DEG),
+            Line(5.36, 21.64, 21.64, 5.36),
+            Arc(20.803, 4.5, 1.2, 314.2 * DEG, 91.6 * DEG),
+            // The joint and the sparkles.
+            Line(14.0, 7.0, 17.0, 10.0),
+            Line(5.0, 6.0, 5.0, 10.0),
+            Line(19.0, 14.0, 19.0, 18.0),
+            Line(10.0, 2.0, 10.0, 4.0),
+            Line(7.0, 8.0, 3.0, 8.0),
+            Line(21.0, 16.0, 17.0, 16.0),
+            Line(11.0, 3.0, 9.0, 3.0),
+        ],
+        Glyph::Pen => vec![
+            // The pen: round end top right, the tip bottom left.
+            Arc(17.877, 5.123, 2.1228, 225.0 * DEG, 180.0 * DEG),
+            Line(19.378, 6.624, 7.368, 18.635),
+            Line(7.368, 18.635, 6.513, 19.141),
+            Line(6.513, 19.141, 3.641, 19.979),
+            Line(3.641, 19.979, 3.021, 19.359),
+            Line(3.021, 19.359, 3.859, 16.487),
+            Line(3.859, 16.487, 4.365, 15.633),
+            Line(4.365, 15.633, 16.376, 3.622),
+            // The line it writes.
+            Line(12.0, 20.0, 21.0, 20.0),
+        ],
+        Glyph::Alert => vec![
+            Arc(12.0, 12.0, 10.0, 270.0 * DEG, 360.0 * DEG),
+            Line(12.0, 8.0, 12.0, 12.0),
+            Line(12.0, 16.0, 12.01, 16.0),
+        ],
+        Glyph::Mic => vec![
+            Arc(12.0, 5.0, 3.0, 180.0 * DEG, 180.0 * DEG),
+            Line(15.0, 5.0, 15.0, 12.0),
+            Arc(12.0, 12.0, 3.0, 0.0, 180.0 * DEG),
+            Line(9.0, 12.0, 9.0, 5.0),
+            Line(19.0, 10.0, 19.0, 12.0),
+            Arc(12.0, 12.0, 7.0, 0.0, 180.0 * DEG),
+            Line(5.0, 12.0, 5.0, 10.0),
+            Line(12.0, 19.0, 12.0, 22.0),
         ],
     }
 }
@@ -992,12 +1392,14 @@ enum Font {
     Text = 0,
     /// Tags and the chip: monospace, regular, with letter spacing.
     Tag = 1,
+    /// Key cap labels in hints: the transcript face, smaller.
+    Key = 2,
 }
 
 /// The platform text renderer. Sizes are physical pixels.
 trait TextRaster {
     /// Font sizes for the next frames; a change drops every cached glyph.
-    fn configure(&mut self, text_px: f32, tag_px: f32, tag_extra: f32);
+    fn configure(&mut self, text_px: f32, tag_px: f32, tag_extra: f32, key_px: f32);
     /// Advance width (the tag font without the trailing letter spacing).
     fn advance(&mut self, font: Font, text: &str) -> f32;
     /// Coverage mask of `text`, cached.
@@ -1012,33 +1414,41 @@ struct Metrics {
     s: f32,
     tk: f32,
     gk: f32,
+    /// Key caps: how much bigger than the design (floor like the tag).
+    kk: f32,
     text_px: f32,
     tag_px: f32,
     tag_extra: f32,
+    key_px: f32,
     /// Hairline width: never below one physical pixel.
     hair: f32,
+    /// Colors of the active style.
+    pal: Palette,
 }
 
 impl Metrics {
-    /// Center of the cancel glyph in design units: the ring keeps its distance
-    /// to the left end when it grows with the tag.
-    fn cancel_x(&self) -> f32 {
-        CANCEL_X - RING_RADIUS + RING_RADIUS * self.gk
-    }
-
     fn new(dpi: f32, user: f32) -> Metrics {
         let s = (dpi * user).max(0.1);
         let text_px = (TEXT_FONT * s).max(MIN_TEXT_DIP * dpi).round().max(1.0);
         let tag_px = (TAG_FONT * s).max(MIN_TAG_DIP * dpi).round().max(1.0);
+        let key_px = (KEY_FONT * s).max(MIN_TAG_DIP * dpi).round().max(1.0);
         Metrics {
             s,
             tk: text_px / (TEXT_FONT * s),
             gk: tag_px / (TAG_FONT * s),
+            kk: key_px / (KEY_FONT * s),
             text_px,
             tag_px,
             tag_extra: (TAG_SPACING * tag_px / TAG_FONT).round().max(1.0),
+            key_px,
             hair: s.max(1.0),
+            pal: HALFTONE_PALETTE,
         }
+    }
+
+    /// Hands the font sizes of this frame to the text renderer.
+    fn configure(&self, raster: &mut dyn TextRaster) {
+        raster.configure(self.text_px, self.tag_px, self.tag_extra, self.key_px);
     }
 }
 
@@ -1140,16 +1550,6 @@ fn chip_width(m: &Metrics, raster: &mut dyn TextRaster) -> f32 {
     (2.0 * CHIP_PAD + GLYPH + 3.0) * m.gk + raster.advance(Font::Tag, CHIP_TEXT) / m.s
 }
 
-/// Lattice origin while recording: centered between the cancel ring and the
-/// right end, so the gaps on both sides of the meter are the same. A tag on
-/// the right only narrows the meter; the lattice stays put.
-fn rec_anchor(m: &Metrics) -> f32 {
-    let ring_edge = m.cancel_x() + RING_RADIUS * m.gk;
-    let span = PILL_WIDTH - EDGE - ring_edge;
-    let columns = ((span - 16.0) / PITCH).floor().max(0.0) + 1.0;
-    (ring_edge + (span - (columns - 1.0) * PITCH) / 2.0).round()
-}
-
 // ------------------------------------------------------------------ model
 
 /// A value that eases toward its target (exponential, time constant in s).
@@ -1243,6 +1643,8 @@ struct Live {
     /// scale), reused while nothing changed: a long hands-free transcript is
     /// not wrapped again on every frame.
     cache: Option<((u64, usize, u32, u32), TextModel)>,
+    /// Styles with a wide transcript panel: the typed text already fills a line.
+    wide: bool,
 }
 
 struct Model {
@@ -1278,9 +1680,15 @@ struct Model {
     text: Option<TextModel>,
     error: Option<(String, bool)>,
     done_tag: Option<DoneTag>,
-    /// The wrapped lines of a hint badge (`DoneTag::is_hint`).
+    /// The wrapped lines of a hint badge (`DoneTag::is_hint`, classic style).
     hint: Vec<String>,
     mode: PillMode,
+    /// The look this model is drawn in (set by the driver every frame).
+    style: PillStyle,
+    /// Whole-pill styles: 1 while a word or hint holds the pill, the meter folds away.
+    fold: Tween,
+    /// Whole-pill styles: the words and hints on screen (`pill/words.rs`).
+    whole: words::State,
 }
 
 impl Model {
@@ -1320,6 +1728,9 @@ impl Model {
             done_tag: None,
             hint: Vec::new(),
             mode: PillMode::Dictate,
+            style: PillStyle::Halftone,
+            fold: Tween::new(0.0),
+            whole: words::State::default(),
         }
     }
 
@@ -1342,6 +1753,7 @@ impl Model {
             // A badge that comes up on its own (the clipboard command hint) has no
             // meter to fold away: start folded.
             self.done.set(1.0);
+            self.fold.set(1.0);
         }
         self.shown = shown;
 
@@ -1357,6 +1769,7 @@ impl Model {
             if look == Look::Rec {
                 self.live = Live::default();
                 self.text = None;
+                self.whole.start_mode();
             }
             self.phase_t = 0.0;
             self.look = look;
@@ -1368,6 +1781,10 @@ impl Model {
                 mode,
             } => {
                 self.level = level.clamp(0.0, 1.0);
+                if *mode != self.mode {
+                    // A push-to-talk press that grew into the forge chord names it again.
+                    self.whole.start_mode();
+                }
                 self.mode = *mode;
                 self.set_live(live_text, phrase);
             }
@@ -1378,45 +1795,6 @@ impl Model {
             _ => {}
         }
 
-        let spec = self.tag_spec();
-        let spec_width = spec.as_ref().map(|spec| tag_width(spec, m, raster));
-        let hint = look == Look::Done && self.done_tag.is_some_and(DoneTag::is_hint);
-        if hint {
-            let max = HINT_MAX_TEXT * m.tk * m.s;
-            self.hint = wrap_hint(&self.done_spec().text, max, raster);
-        }
-        let badge = (look == Look::Done).then(|| {
-            if hint {
-                hint_width(&self.hint, m, raster)
-            } else {
-                badge_width(&self.done_spec(), m, raster)
-            }
-        });
-        let glyph = matches!(look, Look::Rec | Look::Process | Look::Error);
-        let big = look != Look::Idle;
-        // Room for the cancel glyph, a little meter and the tag: a long tag
-        // on a small pill (text floor) widens the pill instead of covering it.
-        let left = if glyph {
-            m.cancel_x() + RING_RADIUS * m.gk + 3.0
-        } else {
-            IDLE_LEFT
-        };
-        let needed = spec_width.map_or(0.0, |width| left + 2.0 * PITCH + TAG_GAP + width + EDGE);
-        // Done closes around the centered badge.
-        self.w.t = match badge {
-            Some(width) => (width + 2.0 * DONE_PAD).round(),
-            None if big => PILL_WIDTH.max(needed),
-            None => IDLE_WIDTH,
-        };
-        self.row_h.t = match look {
-            // A hint is as tall as the recording pill, plus a line per wrapped line.
-            Look::Done if hint => {
-                PILL_HEIGHT + (self.hint.len().max(1) - 1) as f32 * LINE_HEIGHT * m.tk
-            }
-            Look::Done => DONE_HEIGHT,
-            Look::Idle => IDLE_HEIGHT,
-            _ => PILL_HEIGHT,
-        };
         self.rec.t = if look == Look::Rec { 1.0 } else { 0.0 };
         self.process.t = if look == Look::Process { 1.0 } else { 0.0 };
         self.done.t = if look == Look::Done { 1.0 } else { 0.0 };
@@ -1430,9 +1808,60 @@ impl Model {
         if let Some(color) = skin {
             self.acc_color = color;
         }
-        self.x_a.t = if glyph { 1.0 } else { 0.0 };
         self.presence.t = if shown { 1.0 } else { 0.0 };
         self.lift.t = if shown || self.reduced { 0.0 } else { DROP };
+
+        if self.style.renderer().whole_pill() {
+            words::sync(self, m, raster);
+            return;
+        }
+        // Classic: a side tag, uppercase badges and hint text; no whole-pill words.
+        self.fold.t = 0.0;
+        self.whole.layers.clear();
+
+        let spec = self.tag_spec();
+        let spec_width = spec.as_ref().map(|spec| tag_width(spec, m, raster));
+        let hint = look == Look::Done && self.done_tag.is_some_and(DoneTag::is_hint);
+        if hint {
+            let max = self.style.renderer().hint_max_text() * m.tk * m.s;
+            self.hint = wrap_hint(&self.done_spec().text, max, raster);
+        }
+        let badge = (look == Look::Done).then(|| {
+            if hint {
+                hint_width(&self.hint, m, raster)
+            } else {
+                badge_width(&self.done_spec(), m, raster)
+            }
+        });
+        let glyph = matches!(look, Look::Rec | Look::Process | Look::Error);
+        let big = look != Look::Idle;
+        // Room for the cancel glyph, a little meter and the tag: a long tag
+        // on a small pill (text floor) widens the pill instead of covering it.
+        let (left, right) = self.style.renderer().row_ends(m, look);
+        let needed = spec_width.map_or(0.0, |width| left + 2.0 * PITCH + TAG_GAP + width + right);
+        // Done closes around the centered badge.
+        self.w.t = match badge {
+            Some(width) => (width + 2.0 * DONE_PAD).round(),
+            None if big => PILL_WIDTH.max(needed),
+            None => IDLE_WIDTH,
+        };
+        // Some styles widen with the live transcript (the classic panel grew up
+        // to 440 units, then wrapped).
+        let max = self.style.renderer().live_max_width();
+        if look == Look::Rec && max > self.w.t && !self.live.chars.is_empty() {
+            let natural = self.live_line_width(m, raster, max);
+            self.w.t = self.w.t.max(natural.round());
+        }
+        self.row_h.t = match look {
+            // A hint is as tall as the recording pill, plus a line per wrapped line.
+            Look::Done if hint => {
+                PILL_HEIGHT + (self.hint.len().max(1) - 1) as f32 * LINE_HEIGHT * m.tk
+            }
+            Look::Done => DONE_HEIGHT,
+            Look::Idle => IDLE_HEIGHT,
+            _ => PILL_HEIGHT,
+        };
+        self.x_a.t = if glyph { 1.0 } else { 0.0 };
         self.set_tag(spec, spec_width.unwrap_or(0.0));
     }
 
@@ -1546,6 +1975,28 @@ impl Model {
         self.live.version += 1;
     }
 
+    /// Width the typed transcript needs on one line (padding included), capped at
+    /// `max`; once a line is full it stays full for this recording.
+    fn live_line_width(&mut self, m: &Metrics, raster: &mut dyn TextRaster, max: f32) -> f32 {
+        if self.live.wide {
+            return max;
+        }
+        let typed = (self.live.typed.floor() as usize).min(self.live.chars.len());
+        let text: String = self.live.chars[..typed].iter().filter(|c| **c != CHIP_CHAR).collect();
+        let chips = self.live.chars[..typed].iter().filter(|c| **c == CHIP_CHAR).count() as f32;
+        // The space before a chip counts; a trailing space of plain text does not.
+        let text = if chips > 0.0 { text.as_str() } else { text.trim_end() };
+        let width = raster.advance(Font::Text, text) / m.s
+            + chips * (chip_width(m, raster) + 3.0 * m.tk)
+            + 2.0 * PAD_X
+            + 1.0;
+        if width >= max {
+            self.live.wide = true;
+            return max;
+        }
+        width
+    }
+
     /// Lays out the transcript or the error text and sets the line targets.
     fn layout_text(&mut self, m: &Metrics, raster: &mut dyn TextRaster) {
         let text_width = self.w.t - 2.0 * PAD_X;
@@ -1575,7 +2026,8 @@ impl Model {
                 }
                 self.lines.t = lines as f32;
             }
-            Look::Error => {
+            // Whole-pill styles say the error as a hint sentence (`words`), not above the row.
+            Look::Error if !self.style.renderer().whole_pill() => {
                 let (message, retry) = self.error.clone().unwrap_or_default();
                 let model = layout_error(&message, retry, m, raster, text_width);
                 self.lines.t = model.lines as f32;
@@ -1727,9 +2179,11 @@ impl Model {
             &mut self.done,
             &mut self.err,
             &mut self.acc,
+            &mut self.fold,
         ] {
             tween.step(dt, 0.12, 0.002);
         }
+        self.whole.step(raw, self.clock);
         let presence_tau = if self.shown { 0.06 } else { 0.045 };
         self.presence.step(dt, presence_tau, 0.004);
         self.lift.step(dt, if rm { 0.0 } else { 0.07 }, 0.01);
@@ -1795,8 +2249,10 @@ impl Model {
             &self.acc,
             &self.presence,
             &self.lift,
+            &self.fold,
         ];
         tweens.iter().any(|tween| !tween.settled())
+            || self.whole.animating(self.clock)
             || self
                 .labels
                 .iter()
@@ -1918,8 +2374,13 @@ struct Driver {
     /// the window is not resized on every frame of a shrink.
     alloc: (f32, f32),
     body: Vec<u8>,
-    body_key: Option<[i32; 7]>,
+    body_key: Option<[i32; 9]>,
     cap: (u32, f32),
+    /// Draws in this style instead of the global one (tests, card previews).
+    style: Option<PillStyle>,
+    /// Plays the preview level instead of the state's (card previews; the live
+    /// preview uses the global flag).
+    demo: bool,
 }
 
 impl Driver {
@@ -1933,13 +2394,18 @@ impl Driver {
             body: Vec::new(),
             body_key: None,
             cap: (0, 0.0),
+            style: None,
+            demo: false,
         }
     }
 
     /// Back to the start after the window was hidden; buffers are freed.
     fn reset(&mut self) {
         let reduced = self.model.reduced;
+        let (style, demo) = (self.style, self.demo);
         *self = Driver::new();
+        self.style = style;
+        self.demo = demo;
         self.model.reduced = reduced;
         self.model.lift.set(if reduced { 0.0 } else { DROP });
         if let Ok(mut areas) = hit_areas().lock() {
@@ -2003,8 +2469,25 @@ impl Driver {
         raster: &mut dyn TextRaster,
         phrase: &dyn Fn() -> String,
     ) -> FrameInfo {
-        let m = Metrics::new(dpi, user);
-        raster.configure(m.text_px, m.tag_px, m.tag_extra);
+        let style = self.style.unwrap_or_else(current_style);
+        let renderer = style.renderer();
+        let mut m = Metrics::new(dpi, user);
+        m.pal = renderer.palette();
+        self.model.style = style;
+        m.configure(raster);
+        // The settings preview: the recording look with a made-up level, no microphone.
+        let demo;
+        let state = match state {
+            PillState::Recording { live_text, mode, .. } if self.demo || preview_active() => {
+                demo = PillState::Recording {
+                    level: demo_level(self.model.clock),
+                    live_text: live_text.clone(),
+                    mode: *mode,
+                };
+                &demo
+            }
+            _ => state,
+        };
         self.model.sync(state, &m, raster, phrase);
         self.model.layout_text(&m, raster);
         self.model.step(dt);
@@ -2026,7 +2509,7 @@ impl Driver {
         } else {
             (self.alloc.0.max(need.0), self.alloc.1.max(need.1))
         };
-        let margin = MARGIN as i32;
+        let margin = renderer.margin(s);
         let bottom = margin + (DROP * s).ceil() as i32;
         let width = align_up(self.alloc.0.ceil() as i32 + 2 * margin, 2 * align.0.max(1));
         let height = align_up(self.alloc.1.ceil() as i32 + margin + bottom, align.1.max(1));
@@ -2048,18 +2531,20 @@ impl Driver {
             geo.w as i32,
             geo.h as i32,
             geo.r.to_bits() as i32,
+            style.index() as i32,
+            renderer.body_key(&self.model),
         ];
         if self.body_key != Some(key) {
             self.body.clear();
             self.body.resize(count, 0);
             let mut canvas = Canvas::wrap(width, height, &mut self.body);
-            draw_body(&mut canvas, &geo, &m);
+            renderer.draw_body(&mut canvas, &self.model, &geo, &m);
             self.body_key = Some(key);
         }
         self.pixels.copy_from_slice(&self.body);
         let areas = {
             let mut canvas = Canvas::wrap(width, height, &mut self.pixels);
-            compose(&mut canvas, &self.model, &m, raster, &geo, cap)
+            renderer.compose(&mut canvas, &self.model, &m, raster, &geo, cap)
         };
         let presence = self.model.presence.v;
         if presence < 0.999 {
@@ -2102,7 +2587,11 @@ fn geometry(model: &Model, m: &Metrics, width: i32, height: i32, bottom: i32) ->
         w,
         h,
         // A wrapped hint grows taller than the pill but keeps the pill's round ends.
-        r: lerp(model.row_h.v.min(PILL_HEIGHT) / 2.0, PANEL_RADIUS, k1) * s,
+        r: model
+            .style
+            .renderer()
+            .radius(model, lerp(model.row_h.v.min(PILL_HEIGHT) / 2.0, PANEL_RADIUS, k1))
+            * s,
         row_top,
         cy: (row_top + model.row_h.v * s / 2.0).round(),
     }
@@ -2122,24 +2611,6 @@ fn draw_body(canvas: &mut Canvas, g: &Geo, m: &Metrics) {
         CREAM,
         0.11,
     );
-}
-
-/// Everything on top of the body; returns the clickable parts.
-fn compose(
-    canvas: &mut Canvas,
-    model: &Model,
-    m: &Metrics,
-    raster: &mut dyn TextRaster,
-    g: &Geo,
-    cap: f32,
-) -> HitAreas {
-    draw_text(canvas, model, m, raster, g, cap);
-    draw_meter(canvas, model, m, g, rec_anchor(m));
-    let cancel = draw_cancel(canvas, model, m, g);
-    draw_tag(canvas, model, m, raster, g, cap);
-    draw_done(canvas, model, m, raster, g, cap);
-    let confirm = (model.look == Look::Rec && model.rec.v > 0.5).then_some((g.x, g.y, g.w, g.h));
-    HitAreas { cancel, confirm }
 }
 
 fn draw_text(
@@ -2209,7 +2680,7 @@ fn draw_text(
             continue;
         }
         if let Some(mask) = raster.mask(Font::Text, &run) {
-            let (color, opacity) = if item.muted { (MUTED, 1.0) } else { (CREAM, 0.9) };
+            let (color, opacity) = if item.muted { (m.pal.muted, 1.0) } else { (m.pal.fg, 0.9) };
             canvas.blit_mask(
                 &mask,
                 x.round() as i32 - mask.origin_x,
@@ -2235,7 +2706,7 @@ fn draw_text(
                 base - (10.0 * m.tk * s).round(),
                 s.max(1.0).round(),
                 (13.0 * m.tk * s).round(),
-                CREAM,
+                m.pal.fg,
                 0.88 * line_alpha,
             );
         }
@@ -2243,120 +2714,8 @@ fn draw_text(
     canvas.reset_clip();
 }
 
-/// The halftone meter (the website's `levelMeter`).
-fn draw_meter(canvas: &mut Canvas, model: &Model, m: &Metrics, g: &Geo, rec_anchor: f32) {
-    let s = m.s;
-    let fine = s < 2.5;
-    let xa = model.x_a.v;
-    let rec_geometry = ((model.w.v - IDLE_WIDTH) / (PILL_WIDTH - IDLE_WIDTH)).clamp(0.0, 1.0);
-    let left = g.x + s * lerp(IDLE_LEFT, rec_anchor - 3.0, xa);
-    let right = g.x + g.w - s * (EDGE + model.tag_space.v);
-    let anchor = g.x + s * lerp(IDLE_ANCHOR, rec_anchor, rec_geometry);
-    let pitch = PITCH * s;
-    let mid = (left + right) / 2.0;
-    let half = (4.0 * s).max((right - left) / 2.0);
-    let t = model.clock;
-    let (rec_w, process_w, done_w, err_w) = (model.rec.v, model.process.v, model.done.v, model.err.v);
-    let color = mix(mix(CREAM, model.acc_color, model.acc.v), RED, err_w);
-    let dot_mul = lerp(1.0, 0.6, err_w);
-    let p_process = (t * 0.75) % 1.4 - 0.2;
-    // Done folds the dots into the middle: the outer columns go first and
-    // every column drifts a little toward the center while it shrinks.
-    let fold = if model.reduced { done_w } else { done_w * 1.3 };
-    let half_height = ROWS as f32 * CELL / 2.0;
-    let mut j = ((left - anchor) / pitch).floor() as i32 - 1;
-    loop {
-        let x = anchor + j as f32 * pitch;
-        if x > right + 2.0 * s {
-            break;
-        }
-        let column = j;
-        j += 1;
-        let vis = ((x - left).min(right - x) / (2.0 * s) + 1.0).clamp(0.0, 1.0);
-        if vis <= 0.0 {
-            continue;
-        }
-        let kn = ((x - mid).abs() / half).min(1.0);
-        let keep = if model.reduced {
-            1.0 - fold
-        } else {
-            ((1.0 - kn - fold + 0.3) / 0.3).clamp(0.0, 1.0)
-        };
-        if keep <= 0.0 {
-            continue;
-        }
-        let window = 1.0 - 0.5 * kn * kn;
-        let kc = (x - mid).abs() / pitch;
-        let u = ((x - left) / (right - left).max(1.0)).clamp(0.0, 1.0);
-        let (lv_rec, lv_process) = if model.reduced {
-            (0.3 * window, 0.3 * window)
-        } else {
-            let index = (model.head + HISTORY * 4 - (kc.round() as usize).min(HISTORY - 1)) % HISTORY;
-            let rec = model.hist[index]
-                * window
-                * (0.78 + 0.34 * noise((t % 1000.0) * 5.3 + column as f32 * 1.91));
-            let d = u - p_process;
-            let process = 0.5 * (-(d * d) / 0.012).exp();
-            (rec, process)
-        };
-        let lv = (0.06 + rec_w * lv_rec + process_w * lv_process).min(0.96);
-        let drift = if model.reduced { 0.0 } else { 0.35 * done_w };
-        let x = mid + (x - mid) * (1.0 - drift);
-        let cx = if fine { pixel_center(x) } else { x };
-        for r in -3i32..=3 {
-            let d = (r.abs() as f32 * CELL) / half_height;
-            let v = if d <= lv {
-                let kk = d / lv;
-                0.12 + 0.88 * lv.powf(0.7) * (1.0 - 0.55 * kk * kk)
-            } else if d - lv < 0.08 {
-                0.11
-            } else {
-                continue;
-            };
-            let y = g.cy + r as f32 * CELL * s;
-            canvas.circle(
-                cx,
-                if fine { pixel_center(y) } else { y },
-                (0.45 + 1.05 * v) * s * lerp(0.5, 1.0, keep),
-                color,
-                (0.42 + 0.58 * v) * vis * dot_mul * keep,
-            );
-        }
-    }
-}
-
-/// The cancel glyph: a thin X in a hairline ring. Returns its hit circle.
-fn draw_cancel(canvas: &mut Canvas, model: &Model, m: &Metrics, g: &Geo) -> Option<(f32, f32, f32)> {
-    let s = m.s;
-    let ga = model.x_a.v.powi(3);
-    if ga <= 0.01 {
-        return None;
-    }
-    let fine = s < 2.5;
-    let mut gx = g.x + m.cancel_x() * s;
-    let mut gy = g.cy;
-    if fine {
-        gx = pixel_center(gx);
-        gy = pixel_center(gy);
-    }
-    // Scaled like the tag, so it stays in proportion when the tag hits its floor.
-    canvas.ring(gx, gy, RING_RADIUS * m.gk * s, m.hair, CREAM, 0.13 * ga);
-    let size = CANCEL_SIZE * m.gk * s;
-    draw_icon(
-        canvas,
-        Glyph::Cancel,
-        gx - size / 2.0,
-        gy - size / 2.0,
-        size,
-        m.hair,
-        CREAM,
-        0.62 * ga,
-    );
-    let clickable = ga > 0.5 && matches!(model.look, Look::Rec | Look::Process | Look::Error);
-    clickable.then_some((gx, gy, (RING_RADIUS * m.gk + 4.0) * s))
-}
-
-/// The tag at the right end.
+/// The tag at the right end; `edge` is the room right of it in design units.
+#[allow(clippy::too_many_arguments)]
 fn draw_tag(
     canvas: &mut Canvas,
     model: &Model,
@@ -2364,6 +2723,7 @@ fn draw_tag(
     raster: &mut dyn TextRaster,
     g: &Geo,
     cap: f32,
+    edge: f32,
 ) {
     let s = m.s;
     let room = (model.tag_space.v / model.space_full.max(1.0)).clamp(0.0, 1.0);
@@ -2371,7 +2731,7 @@ fn draw_tag(
     if alpha <= 0.01 || model.labels.is_empty() {
         return;
     }
-    let right = (g.x + g.w - EDGE * s).round();
+    let right = (g.x + g.w - edge * s).round();
     // The box only takes the room the meter has already given up, so dots
     // never run under it.
     let box_width = model.tag_w.v.min((model.tag_space.v - TAG_GAP).max(0.0));
@@ -2387,8 +2747,8 @@ fn draw_tag(
         height - hair,
         TAG_RADIUS * m.gk * s,
         hair,
-        mix(CREAM, RED, err),
-        lerp(0.22, 0.5, err) * alpha,
+        mix(m.pal.fg, m.pal.error, err),
+        lerp(m.pal.line, 0.5, err) * alpha,
     );
     canvas.set_clip(left, top, right, top + height);
     for label in &model.labels {
@@ -2457,7 +2817,7 @@ fn draw_done(
             (cy - icon / 2.0).round(),
             icon,
             k.max(1.0),
-            CREAM,
+            m.pal.fg,
             0.85 * alpha * shown,
             draw,
         );
@@ -2485,7 +2845,7 @@ fn draw_done(
                 &mask,
                 pen.round() as i32 - mask.origin_x,
                 (base + rise) as i32 - mask.baseline,
-                CREAM,
+                m.pal.fg,
                 0.85 * alpha * a,
             );
         }
@@ -2547,7 +2907,7 @@ fn draw_hint(
         (first_mid - icon / 2.0).round(),
         icon,
         k.max(1.0),
-        CREAM,
+        m.pal.fg,
         0.85 * alpha * shown,
         draw,
     );
@@ -2568,7 +2928,7 @@ fn draw_hint(
                 &mask,
                 left as i32 - mask.origin_x,
                 (base + rise) as i32 - mask.baseline,
-                CREAM,
+                m.pal.fg,
                 0.88 * alpha * a,
             );
         }
@@ -2594,7 +2954,7 @@ fn draw_tag_label(
         0.0
     };
     let x0 = (cx - (text_width + glyph_width) / 2.0).round();
-    let color = if spec.error { RED } else { CREAM };
+    let color = if spec.error { m.pal.error } else { m.pal.fg };
     if let Some(glyph) = spec.glyph {
         let size = GLYPH * k;
         draw_icon(
@@ -2644,7 +3004,7 @@ fn draw_chip(
         height - hair,
         CHIP_RADIUS * k,
         hair,
-        CREAM,
+        m.pal.fg,
         0.26 * alpha,
     );
     let middle = top + height / 2.0;
@@ -2655,7 +3015,7 @@ fn draw_chip(
         (middle - GLYPH * k / 2.0).round(),
         GLYPH * k,
         k.max(1.0),
-        CREAM,
+        m.pal.fg,
         0.8 * alpha,
     );
     if let Some(mask) = raster.mask(Font::Tag, CHIP_TEXT) {
@@ -2663,7 +3023,7 @@ fn draw_chip(
             &mask,
             (left + (CHIP_PAD + GLYPH + 3.0) * k).round() as i32 - mask.origin_x,
             (middle + cap / 2.0).round() as i32 - mask.baseline,
-            CREAM,
+            m.pal.fg,
             0.8 * alpha,
         );
     }
@@ -2687,76 +3047,121 @@ fn kind_animates(kind: u8) -> bool {
     matches!(kind, 2 | 3 | 5)
 }
 
+/// Minimal PNG encoder (stored deflate blocks): test sheets and the small style
+/// cards in Settings > Pill. `rgba` is straight (not premultiplied) RGBA.
+fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { 0xedb8_8320 ^ (crc >> 1) } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+    }
+    let mut raw = Vec::new();
+    for row in rgba.chunks((width * 4) as usize) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (i, block) in blocks.iter().enumerate() {
+        zlib.push(if i + 1 == blocks.len() { 1 } else { 0 });
+        let len = block.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + byte as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// One frame of `style` for its card in Settings > Pill: the recording look with
+/// the preview level, rendered by the real renderer at `dpi` (the page's device
+/// pixel ratio) and 80 % pill size. PNG bytes plus the size in physical pixels;
+/// `None` where no offscreen text renderer exists (Linux needs the GTK thread).
+pub fn style_card_png(style: PillStyle, dpi: f32) -> Option<(u32, u32, Vec<u8>)> {
+    #[cfg(windows)]
+    {
+        let mut raster = win::GdiRaster::new()?;
+        let mut driver = Driver::new();
+        driver.style = Some(style);
+        driver.demo = true;
+        let phrase = String::new;
+        let state = PillState::Recording { level: 0.0, live_text: String::new(), mode: PillMode::Dictate };
+        let dpi = dpi.clamp(1.0, 4.0);
+        let dt = 1.0 / 60.0;
+        let mut info = driver.frame(&state, 0.0, dpi, 0.8, (1, 1), &mut raster, &phrase);
+        // 1.9 s in: the pill has grown in and the dots carry a phrase.
+        for _ in 0..114 {
+            info = driver.frame(&state, dt, dpi, 0.8, (1, 1), &mut raster, &phrase);
+        }
+        let mut rgba = Vec::with_capacity(driver.pixels().len());
+        for px in driver.pixels().chunks_exact(4) {
+            let a = px[3] as u32;
+            let straight = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a / 2) / a).min(255) as u8 };
+            rgba.extend_from_slice(&[straight(px[2]), straight(px[1]), straight(px[0]), px[3]]);
+        }
+        let (w, h) = (info.width as u32, info.height as u32);
+        Some((w, h, encode_png(w, h, &rgba)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (style, dpi);
+        None
+    }
+}
+
 // ------------------------------------------------------------ shared tests
 
 #[cfg(test)]
 mod test_support {
     use super::*;
 
-    /// Minimal PNG writer (stored deflate blocks), enough for test previews.
+    /// Tests that set the paste key or the clipboard phrase (globals) hold this.
+    pub(super) static HINT_TEXT: Mutex<()> = Mutex::new(());
+
+    /// Writes a PNG (see `encode_png`).
     pub(super) fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) {
-        fn crc32(data: &[u8]) -> u32 {
-            let mut crc = 0xffff_ffffu32;
-            for &byte in data {
-                crc ^= byte as u32;
-                for _ in 0..8 {
-                    crc = if crc & 1 != 0 { 0xedb8_8320 ^ (crc >> 1) } else { crc >> 1 };
-                }
-            }
-            !crc
-        }
-        fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            let mut body = kind.to_vec();
-            body.extend_from_slice(data);
-            out.extend_from_slice(&body);
-            out.extend_from_slice(&crc32(&body).to_be_bytes());
-        }
-        let mut raw = Vec::new();
-        for row in rgba.chunks((width * 4) as usize) {
-            raw.push(0);
-            raw.extend_from_slice(row);
-        }
-        let mut zlib = vec![0x78, 0x01];
-        let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
-        for (i, block) in blocks.iter().enumerate() {
-            zlib.push(if i + 1 == blocks.len() { 1 } else { 0 });
-            let len = block.len() as u16;
-            zlib.extend_from_slice(&len.to_le_bytes());
-            zlib.extend_from_slice(&(!len).to_le_bytes());
-            zlib.extend_from_slice(block);
-        }
-        let (mut a, mut b) = (1u32, 0u32);
-        for &byte in &raw {
-            a = (a + byte as u32) % 65_521;
-            b = (b + a) % 65_521;
-        }
-        zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
-        let mut ihdr = Vec::new();
-        ihdr.extend_from_slice(&width.to_be_bytes());
-        ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-        chunk(&mut png, b"IHDR", &ihdr);
-        chunk(&mut png, b"IDAT", &zlib);
-        chunk(&mut png, b"IEND", &[]);
-        std::fs::write(path, png).unwrap();
+        std::fs::write(path, encode_png(width, height, rgba)).unwrap();
     }
 
     /// Text raster without a font: fixed advance per character, solid boxes.
     pub(super) struct FakeRaster {
-        px: [f32; 2],
+        px: [f32; 3],
     }
 
     impl FakeRaster {
         pub(super) fn new() -> FakeRaster {
-            FakeRaster { px: [12.0, 9.0] }
+            FakeRaster { px: [12.0, 9.0, 10.0] }
         }
     }
 
     impl TextRaster for FakeRaster {
-        fn configure(&mut self, text_px: f32, tag_px: f32, _tag_extra: f32) {
-            self.px = [text_px, tag_px];
+        fn configure(&mut self, text_px: f32, tag_px: f32, _tag_extra: f32, key_px: f32) {
+            self.px = [text_px, tag_px, key_px];
         }
 
         fn advance(&mut self, font: Font, text: &str) -> f32 {
@@ -2886,6 +3291,7 @@ mod tests {
     #[test]
     fn done_closes_around_a_centered_badge_and_drops_the_meter() {
         let mut driver = Driver::new();
+        driver.style = Some(PillStyle::Halftone);
         let mut raster = FakeRaster::new();
         run(&mut driver, &PillState::Processing, 1.0, &mut raster);
         run(&mut driver, &PillState::Done { tag: Some(DoneTag::Pasted) }, 1.0, &mut raster);
@@ -2921,6 +3327,7 @@ mod tests {
     #[test]
     fn a_click_on_the_recording_pill_stops_it() {
         let mut driver = Driver::new();
+        driver.style = Some(PillStyle::Halftone);
         let mut raster = FakeRaster::new();
         let state = PillState::Recording {
             level: 0.5,
@@ -2929,14 +3336,14 @@ mod tests {
         };
         run(&mut driver, &state, 1.0, &mut raster);
         let m = Metrics::new(1.0, 1.0);
-        raster.configure(m.text_px, m.tag_px, m.tag_extra);
+        m.configure(&mut raster);
         let g = geometry(&driver.model, &m, driver.width, driver.height, MARGIN as i32 + DROP as i32);
         let mut pixels = vec![0u8; (driver.width * driver.height * 4) as usize];
         let mut canvas = Canvas::wrap(driver.width, driver.height, &mut pixels);
-        let areas = compose(&mut canvas, &driver.model, &m, &mut raster, &g, 6.0);
+        let areas = PillStyle::Halftone.renderer().compose(&mut canvas, &driver.model, &m, &mut raster, &g, 6.0);
         let (x, y, w, h) = areas.confirm.expect("recording exposes the stop area");
         assert!(x <= g.x + 1.0 && x + w >= g.x + g.w - 1.0 && y <= g.cy && y + h >= g.cy);
-        assert!(areas.cancel.is_some());
+        assert!(areas.cancel.is_none(), "no X: Escape cancels");
     }
 
     #[test]
@@ -3039,7 +3446,7 @@ mod tests {
     fn error_text_is_capped_and_keeps_the_saved_note() {
         let mut raster = FakeRaster::new();
         let m = Metrics::new(1.0, 1.0);
-        raster.configure(m.text_px, m.tag_px, m.tag_extra);
+        m.configure(&mut raster);
         let long = "Transcription failed: the provider did not answer in time, check your \
             connection and the API key, then try again from Home or click the pill.";
         let model = layout_error(long, true, &m, &mut raster, PILL_WIDTH - 2.0 * PAD_X);
@@ -3055,12 +3462,161 @@ mod tests {
     }
 
     #[test]
+    fn style_ids_round_trip_and_unknown_ids_fall_back_to_halftone() {
+        for style in PillStyle::ALL {
+            assert_eq!(PillStyle::from_id(style.id()), style);
+            assert!(!style.name().is_empty() && !style.line().is_empty());
+        }
+        let ids: std::collections::HashSet<_> = PillStyle::ALL.iter().map(|s| s.id()).collect();
+        assert_eq!(ids.len(), PillStyle::ALL.len());
+        assert_eq!(PillStyle::from_id(""), PillStyle::Halftone);
+        assert_eq!(PillStyle::from_id("nope"), PillStyle::Halftone);
+        assert_eq!(PillStyle::from_id(" classic "), PillStyle::Classic);
+        assert_eq!(PillStyle::from_id("line"), PillStyle::Line);
+        assert!(PillStyle::ALL.contains(&PillStyle::Line), "Line has a settings card");
+        assert!(PillStyle::Line.renderer().whole_pill() && PillStyle::Halftone.renderer().whole_pill());
+        assert!(!PillStyle::Classic.renderer().whole_pill(), "classic keeps its side tag and buttons");
+    }
+
+    /// The classic pill at rest: same shape as halftone, room for its shadow, a
+    /// cancel button on the left and the white done button on the right.
+    #[test]
+    fn classic_style_draws_the_old_pill_around_the_same_states() {
+        let mut raster = FakeRaster::new();
+        let rec = PillState::Recording { level: 0.6, live_text: String::new(), mode: PillMode::Dictate };
+        let mut half = Driver::new();
+        half.style = Some(PillStyle::Halftone);
+        let mut classic = Driver::new();
+        classic.style = Some(PillStyle::Classic);
+        let hi = run(&mut half, &rec, 1.0, &mut raster);
+        let ci = run(&mut classic, &rec, 1.0, &mut raster);
+        assert_eq!(hi.rest.2, ci.rest.2, "same width");
+        assert_eq!(hi.rest.3, ci.rest.3, "same height");
+        assert!(ci.bottom > hi.bottom && ci.width > hi.width, "room for the shadow");
+
+        let mut m = Metrics::new(1.0, 1.0);
+        m.pal = PillStyle::Classic.renderer().palette();
+        m.configure(&mut raster);
+        let g = geometry(&classic.model, &m, classic.width, classic.height, ci.bottom);
+        let mut pixels = vec![0u8; (classic.width * classic.height * 4) as usize];
+        let mut canvas = Canvas::wrap(classic.width, classic.height, &mut pixels);
+        let areas = PillStyle::Classic.renderer().compose(&mut canvas, &classic.model, &m, &mut raster, &g, 6.0);
+        let (cx, _, radius) = areas.cancel.expect("the cancel button is clickable");
+        assert!((cx - (g.x + 26.0)).abs() < 1.0 && radius >= 15.0);
+        assert!(areas.confirm.is_some(), "a click on the pill stops the dictation");
+
+        // The done button: an opaque white disc 26 px from the right end.
+        let pixel = |driver: &Driver, x: f32, y: f32| {
+            let index = ((y as i32 * driver.width + x as i32) * 4) as usize;
+            [driver.pixels[index], driver.pixels[index + 1], driver.pixels[index + 2], driver.pixels[index + 3]]
+        };
+        let right = pixel(&classic, g.x + g.w - 26.0 - 8.0, g.cy - 8.0);
+        assert!(right.iter().all(|&c| c > 240), "white done button, got {right:?}");
+        let hg = geometry(&half.model, &Metrics::new(1.0, 1.0), half.width, half.height, hi.bottom);
+        let ink = pixel(&half, hg.x + hg.w - 26.0 - 8.0, hg.cy - 8.0);
+        // A meter dot may sit there; an opaque white disc may not.
+        assert!(!ink.iter().all(|&c| c > 240), "halftone has no white button there, got {ink:?}");
+    }
+
+    /// Tags, badges and hints are shared: every state works in the classic style.
+    #[test]
+    fn classic_style_names_modes_badges_and_hints() {
+        let _guard = HINT_TEXT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut raster = FakeRaster::new();
+        let mut driver = Driver::new();
+        driver.style = Some(PillStyle::Classic);
+        let forge = PillState::Recording { level: 0.4, live_text: String::new(), mode: PillMode::Forge };
+        run(&mut driver, &forge, 0.8, &mut raster);
+        assert_eq!(driver.model.tag_key, Some("forge"));
+        // The tag sits between the dots and the done button, the pill makes room.
+        assert!(driver.model.w.t >= PILL_WIDTH);
+        run(&mut driver, &PillState::Processing, 0.6, &mut raster);
+        assert_eq!(driver.model.tag_key, Some("writing"));
+        run(&mut driver, &PillState::Done { tag: Some(DoneTag::Pasted) }, 0.8, &mut raster);
+        assert_eq!(driver.model.look, Look::Done);
+        assert!(driver.model.w.t < PILL_WIDTH, "closes around the PASTED badge");
+        set_paste_key("Shift+Alt+Z");
+        run(&mut driver, &PillState::Done { tag: Some(DoneTag::NotPasted) }, 0.8, &mut raster);
+        assert!(!driver.model.hint.is_empty());
+        run(
+            &mut driver,
+            &PillState::Error { message: "Transcription failed.".into(), retry: true },
+            0.8,
+            &mut raster,
+        );
+        assert_eq!(driver.model.tag_key, Some("retry"));
+        assert!(driver.model.err.v > 0.9);
+
+        let mut live = Driver::new();
+        live.style = Some(PillStyle::Classic);
+        let text = PillState::Recording { level: 0.4, live_text: "Hallo zusammen, kurzer Test.".into(), mode: PillMode::Dictate };
+        run(&mut live, &text, 2.0, &mut raster);
+        assert!(live.model.lines.v >= 1.0, "the live transcript grows the classic pill too");
+        assert!(live.model.w.t > PILL_WIDTH, "and widens it like 0.1.18");
+        let mut half = Driver::new();
+        half.style = Some(PillStyle::Halftone);
+        run(&mut half, &text, 2.0, &mut raster);
+        assert_eq!(half.model.w.t, PILL_WIDTH, "halftone keeps its width");
+    }
+
+    /// Switching the style while the pill is up redraws it at once, same state.
+    #[test]
+    fn switching_the_style_redraws_the_pill_on_screen() {
+        let mut raster = FakeRaster::new();
+        let rec = PillState::Recording { level: 0.5, live_text: String::new(), mode: PillMode::Command };
+        let mut driver = Driver::new();
+        driver.style = Some(PillStyle::Halftone);
+        let before = run(&mut driver, &rec, 1.0, &mut raster);
+        let body = driver.body_key;
+        driver.style = Some(PillStyle::Classic);
+        let phrase = || String::new();
+        let after = driver.frame(&rec, 1.0 / 60.0, 1.0, 1.0, (1, 1), &mut raster, &phrase);
+        assert_ne!(driver.body_key, body, "the body is drawn again");
+        assert!(after.width > before.width, "the shadow gets its margin");
+        assert_eq!(driver.model.look, Look::Rec);
+        assert_eq!(driver.model.tag_key, Some("command"));
+        assert_eq!(driver.model.style, PillStyle::Classic);
+    }
+
+    /// The settings preview plays a made-up level, so the meter moves without a microphone.
+    #[test]
+    fn the_preview_pill_moves_without_a_microphone() {
+        let mut raster = FakeRaster::new();
+        for style in PillStyle::ALL {
+            let mut driver = Driver::new();
+            driver.style = Some(style);
+            driver.demo = true;
+            let rec = PillState::Recording { level: 0.0, live_text: String::new(), mode: PillMode::Dictate };
+            run(&mut driver, &rec, 1.5, &mut raster);
+            assert!(driver.model.hist.iter().any(|&v| v > 0.2), "{style:?} meter stays flat");
+        }
+        assert!((0..400).map(|i| demo_level(i as f32 * 0.02)).all(|v| (0.0..=1.0).contains(&v)));
+    }
+
+    /// A dictation always wins: it ends the preview, and a busy pill is never taken.
+    #[test]
+    fn a_dictation_takes_the_pill_over_from_the_preview() {
+        *state_cell().lock().unwrap() = PillState::Hidden;
+        preview_show(60_000);
+        assert!(preview_active());
+        assert!(matches!(current_state(), PillState::Recording { level, .. } if level == 0.0));
+        set_state(PillState::Processing);
+        assert!(!preview_active());
+        preview_show(60_000);
+        assert!(!preview_active(), "never over a running dictation");
+        assert_eq!(current_state(), PillState::Processing);
+        *state_cell().lock().unwrap() = PillState::Hidden;
+    }
+
+    #[test]
     fn small_pills_keep_text_legible_and_make_room_for_the_tag() {
         // 55 % on a 175 % display: text and tag stay at their floor sizes.
         let m = Metrics::new(1.75, 0.55);
         assert!(m.text_px >= MIN_TEXT_DIP * 1.75 - 0.5);
         assert!(m.tag_px >= MIN_TAG_DIP * 1.75 - 0.5);
+        assert!(m.key_px >= MIN_TAG_DIP * 1.75 - 0.5, "key caps keep the tag floor");
         let mut driver = Driver::new();
+        driver.style = Some(PillStyle::Classic);
         let mut raster = FakeRaster::new();
         let phrase = || String::new();
         let state = PillState::Error {
@@ -3083,6 +3639,7 @@ mod tests {
              typed it into the settings anyway and it goes on and on and on and on",
         ];
         let phrase = || String::new();
+        let _guard = HINT_TEXT.lock().unwrap_or_else(|e| e.into_inner());
         let mut cases: Vec<(DoneTag, String)> = Vec::new();
         for key in keys {
             cases.push((DoneTag::NotPasted, key.to_string()));
@@ -3097,6 +3654,8 @@ mod tests {
                     _ => *SAY_PHRASE.lock().unwrap() = value.clone(),
                 }
                 let mut driver = Driver::new();
+                // The classic hint; whole-pill hints are tested in `words`.
+                driver.style = Some(PillStyle::Classic);
                 let mut raster = FakeRaster::new();
                 let state = PillState::Done { tag: Some(*tag) };
                 for _ in 0..90 {
@@ -3613,13 +4172,13 @@ mod win {
         old_bitmap: HGDIOBJ,
         bits: *mut u8,
         scratch: (i32, i32),
-        fonts: [HGDIOBJ; 2],
-        ascent: [i32; 2],
-        line: [i32; 2],
+        fonts: [HGDIOBJ; 3],
+        ascent: [i32; 3],
+        line: [i32; 3],
         extra: i32,
-        sizes: (u32, u32, u32),
-        widths: [HashMap<String, f32>; 2],
-        masks: [HashMap<String, Rc<Mask>>; 2],
+        sizes: (u32, u32, u32, u32),
+        widths: [HashMap<String, f32>; 3],
+        masks: [HashMap<String, Rc<Mask>>; 3],
     }
 
     impl GdiRaster {
@@ -3637,13 +4196,13 @@ mod win {
                     old_bitmap: HGDIOBJ::default(),
                     bits: std::ptr::null_mut(),
                     scratch: (0, 0),
-                    fonts: [HGDIOBJ::default(); 2],
-                    ascent: [0; 2],
-                    line: [0; 2],
+                    fonts: [HGDIOBJ::default(); 3],
+                    ascent: [0; 3],
+                    line: [0; 3],
                     extra: 0,
-                    sizes: (0, 0, 0),
-                    widths: [HashMap::new(), HashMap::new()],
-                    masks: [HashMap::new(), HashMap::new()],
+                    sizes: (0, 0, 0, 0),
+                    widths: [HashMap::new(), HashMap::new(), HashMap::new()],
+                    masks: [HashMap::new(), HashMap::new(), HashMap::new()],
                 })
             }
         }
@@ -3766,8 +4325,8 @@ mod win {
     }
 
     impl TextRaster for GdiRaster {
-        fn configure(&mut self, text_px: f32, tag_px: f32, tag_extra: f32) {
-            let key = (text_px.to_bits(), tag_px.to_bits(), tag_extra.to_bits());
+        fn configure(&mut self, text_px: f32, tag_px: f32, tag_extra: f32, key_px: f32) {
+            let key = (text_px.to_bits(), tag_px.to_bits(), tag_extra.to_bits(), key_px.to_bits());
             if key == self.sizes && !self.fonts[0].is_invalid() {
                 return;
             }
@@ -3783,8 +4342,9 @@ mod win {
                     &["Segoe UI Variable Text", "Segoe UI"],
                 );
                 self.fonts[1] = self.make_font(tag_px as i32, &["Cascadia Mono", "Consolas"]);
+                self.fonts[2] = self.make_font(key_px as i32, &["Segoe UI Variable Text", "Segoe UI"]);
                 self.extra = tag_extra.round() as i32;
-                for index in 0..2 {
+                for index in 0..3 {
                     SelectObject(self.dc, self.fonts[index]);
                     let mut metrics = TEXTMETRICW::default();
                     let _ = GetTextMetricsW(self.dc, &mut metrics);
@@ -4097,7 +4657,7 @@ mod win {
         /// One sheet at 175 % DPI and the configured pill size: the recording pill,
         /// PASTED and both hints with short and long shortcuts and phrases, settled,
         /// on a dark and a light background. `hints-compare.png`.
-        fn hint_comparison(directory: &std::path::Path) {
+        fn hint_comparison(directory: &std::path::Path, style: &str) {
             let dpi = 1.75;
             let user = configured_scale();
             let phrase = || "paste clipboard".to_string();
@@ -4181,10 +4741,218 @@ mod win {
                 }
                 top += h + gap;
             }
-            let path = directory.join("hints-compare.png");
+            let path = directory.join(format!("{style}_hints-compare.png"));
             write_png(&path, width, height, &sheet);
             println!("hint comparison at 175 % DPI, pill size {:.0} %: {}", user * 100.0, path.display());
             set_paste_key("Shift+Alt+Z");
+        }
+
+        /// Cells of equal size (the widest and tallest shot), shots centered and
+        /// bottom aligned, rows of `per_row`, on an opaque grey sheet.
+        fn grid(shots: &[(u32, u32, Vec<u8>)], per_row: usize) -> (u32, u32, Vec<u8>) {
+            let gap = 10u32;
+            let cell_w = shots.iter().map(|s| s.0).max().unwrap_or(1);
+            let cell_h = shots.iter().map(|s| s.1).max().unwrap_or(1);
+            let rows = shots.len().div_ceil(per_row) as u32;
+            let width = per_row as u32 * (cell_w + gap) + gap;
+            let height = rows * (cell_h + gap) + gap;
+            let mut out = Vec::with_capacity((width * height * 4) as usize);
+            for _ in 0..width * height {
+                out.extend_from_slice(&[0x30, 0x30, 0x33, 0xff]);
+            }
+            for (index, (w, h, rgba)) in shots.iter().enumerate() {
+                let left = gap + (index % per_row) as u32 * (cell_w + gap) + (cell_w - w) / 2;
+                let top = gap + (index / per_row) as u32 * (cell_h + gap) + (cell_h - h);
+                for y in 0..*h {
+                    let from = (y * w * 4) as usize;
+                    let to = (((top + y) * width + left) * 4) as usize;
+                    out[to..to + (*w * 4) as usize].copy_from_slice(&rgba[from..from + (*w * 4) as usize]);
+                }
+            }
+            (width, height, out)
+        }
+
+        /// Plays `state` for `seconds` at 60 fps (the level from `level` while
+        /// recording); returns the last frame and the time spent drawing.
+        #[allow(clippy::too_many_arguments)]
+        fn play(
+            driver: &mut Driver,
+            raster: &mut GdiRaster,
+            state: &PillState,
+            seconds: f32,
+            level: &dyn Fn(f32) -> f32,
+            dpi: f32,
+            user: f32,
+        ) -> (FrameInfo, std::time::Duration, usize) {
+            let phrase = || "paste clipboard".to_string();
+            let frames = ((seconds * 60.0).round() as usize).max(1);
+            let mut info = None;
+            let mut spent = std::time::Duration::ZERO;
+            for _ in 0..frames {
+                let mut state = state.clone();
+                if let PillState::Recording { level: value, .. } = &mut state {
+                    *value = level(driver.model.clock);
+                }
+                let started = Instant::now();
+                info = Some(driver.frame(&state, 1.0 / 60.0, dpi, user, (1, 1), raster, &phrase));
+                spent += started.elapsed();
+            }
+            (info.unwrap(), spent, frames)
+        }
+
+        /// For each style at 175 % DPI and the pill size from settings.json (read
+        /// only): `<style>_sheet.png` with every state like the mockup grid
+        /// (idle, silence, speaking, pause, live text, command, prompt forge,
+        /// writing, pasted, clipboard, copied, error, not pasted, say the phrase,
+        /// long shortcut, long phrase, long error), `<style>_transition.png` with
+        /// the mockup's two film strips (speaking to Writing at 0, 80, 160, 240,
+        /// 320, 420, 560, 800 ms; Writing to Pasted at 0, 60, 120, 180, 240, 320,
+        /// 420, 700 ms) plus Command giving way to the meter, and the cost per frame.
+        fn style_sheets(directory: &std::path::Path, style: PillStyle) {
+            let dpi = 1.75;
+            let user = configured_scale();
+            let mut raster = GdiRaster::new().unwrap();
+            let dark = |_: i32, _: i32| [0x17u8, 0x18, 0x1b];
+            let snap = |driver: &Driver, info: FrameInfo| on_background(driver.pixels(), info.width, info.height, &dark, 1);
+            let speech = |t: f32| speak(t, 1.7);
+            let silent = |_: f32| 0.0;
+            let rec = |text: &str, mode: PillMode| PillState::Recording { level: 0.0, live_text: text.into(), mode };
+            let done = |tag| PillState::Done { tag: Some(tag) };
+            let new_driver = || {
+                let mut driver = Driver::new();
+                driver.style = Some(style);
+                driver
+            };
+            set_paste_key("Shift+Alt+Z");
+            *SAY_PHRASE.lock().unwrap() = "paste clipboard".into();
+
+            // Cost per frame: meter while speaking, a word, a hint coming in.
+            let mut driver = new_driver();
+            let (_, meter, n1) = play(&mut driver, &mut raster, &rec("", PillMode::Dictate), 3.0, &speech, dpi, user);
+            let (_, word, n2) = play(&mut driver, &mut raster, &PillState::Processing, 1.0, &silent, dpi, user);
+            let (_, hint, n3) = play(&mut driver, &mut raster, &done(DoneTag::NotPasted), 1.0, &silent, dpi, user);
+            let ms = |d: std::time::Duration, n: usize| d.as_secs_f64() * 1000.0 / n as f64;
+            println!(
+                "{}: {:.3} ms per frame speaking, {:.3} ms Writing, {:.3} ms not-pasted hint (175 % DPI, {:.0} % pill)",
+                style.id(),
+                ms(meter, n1),
+                ms(word, n2),
+                ms(hint, n3),
+                user * 100.0
+            );
+
+            let mut shots = Vec::new();
+            let lead = |driver: &mut Driver, raster: &mut GdiRaster| {
+                play(driver, raster, &rec("", PillMode::Dictate), 1.4, &speech, dpi, user);
+                play(driver, raster, &PillState::Processing, 0.6, &silent, dpi, user);
+            };
+            // Idle, silence, speaking, a pause after speech.
+            let mut driver = new_driver();
+            let (info, ..) = play(&mut driver, &mut raster, &PillState::Idle, 0.8, &silent, dpi, user);
+            shots.push(snap(&driver, info));
+            let mut driver = new_driver();
+            let (info, ..) = play(&mut driver, &mut raster, &rec("", PillMode::Dictate), 1.2, &silent, dpi, user);
+            shots.push(snap(&driver, info));
+            let mut driver = new_driver();
+            let (info, ..) = play(&mut driver, &mut raster, &rec("", PillMode::Dictate), 2.4, &speech, dpi, user);
+            shots.push(snap(&driver, info));
+            let (info, ..) = play(&mut driver, &mut raster, &rec("", PillMode::Dictate), 0.3, &silent, dpi, user);
+            shots.push(snap(&driver, info));
+            // Live text.
+            let mut driver = new_driver();
+            let (info, ..) = play(
+                &mut driver,
+                &mut raster,
+                &rec("Kannst du mir die Notizen von heute schicken?", PillMode::Dictate),
+                2.5,
+                &speech,
+                dpi,
+                user,
+            );
+            shots.push(snap(&driver, info));
+            // Command and prompt forge at the start.
+            for mode in [PillMode::Command, PillMode::Forge] {
+                let mut driver = new_driver();
+                let (info, ..) = play(&mut driver, &mut raster, &rec("", mode), 0.6, &silent, dpi, user);
+                shots.push(snap(&driver, info));
+            }
+            // Writing, then the done words.
+            let mut driver = new_driver();
+            play(&mut driver, &mut raster, &rec("", PillMode::Dictate), 1.4, &speech, dpi, user);
+            let (info, ..) = play(&mut driver, &mut raster, &PillState::Processing, 1.0, &silent, dpi, user);
+            shots.push(snap(&driver, info));
+            for tag in [DoneTag::Pasted, DoneTag::Clipboard, DoneTag::Copied] {
+                let mut driver = new_driver();
+                lead(&mut driver, &mut raster);
+                let (info, ..) = play(&mut driver, &mut raster, &done(tag), 1.0, &silent, dpi, user);
+                shots.push(snap(&driver, info));
+            }
+            // Error, hints, long variants.
+            let error = |message: &str, retry: bool| PillState::Error { message: message.into(), retry };
+            let cases: Vec<(&str, &str, PillState)> = vec![
+                ("Shift+Alt+Z", "paste clipboard", error("Transcription failed.", true)),
+                ("Shift+Alt+Z", "paste clipboard", done(DoneTag::NotPasted)),
+                ("Shift+Alt+Z", "paste clipboard", done(DoneTag::SayClipboard)),
+                ("Ctrl+Shift+Alt+F12", "paste clipboard", done(DoneTag::NotPasted)),
+                ("Shift+Alt+Z", "füge den Inhalt der Zwischenablage hier ein", done(DoneTag::SayClipboard)),
+                (
+                    "Shift+Alt+Z",
+                    "paste clipboard",
+                    error(
+                        "Could not start. The microphone could not be opened: the device is in use by another application or was unplugged.",
+                        false,
+                    ),
+                ),
+            ];
+            for (key, phrase, state) in cases {
+                set_paste_key(key);
+                *SAY_PHRASE.lock().unwrap() = phrase.into();
+                let mut driver = new_driver();
+                lead(&mut driver, &mut raster);
+                let (info, ..) = play(&mut driver, &mut raster, &state, 1.2, &silent, dpi, user);
+                shots.push(snap(&driver, info));
+            }
+            let (w, h, rgba) = grid(&shots, 3);
+            let path = directory.join(format!("{}_sheet.png", style.id()));
+            write_png(&path, w, h, &rgba);
+            println!("{}", path.display());
+
+            // The mockup's film strips, plus Command giving way to the meter.
+            let mut strips = Vec::new();
+            let mut driver = new_driver();
+            let (info, ..) = play(&mut driver, &mut raster, &rec("", PillMode::Dictate), 2.0, &speech, dpi, user);
+            strips.push(snap(&driver, info));
+            let mut at = 0.0;
+            for ms in [80.0, 160.0, 240.0, 320.0, 420.0, 560.0, 800.0] {
+                let (info, ..) = play(&mut driver, &mut raster, &PillState::Processing, (ms - at) / 1000.0, &silent, dpi, user);
+                strips.push(snap(&driver, info));
+                at = ms;
+            }
+            let (info, ..) = play(&mut driver, &mut raster, &PillState::Processing, 0.4, &silent, dpi, user);
+            strips.push(snap(&driver, info));
+            let mut at = 0.0;
+            for ms in [60.0, 120.0, 180.0, 240.0, 320.0, 420.0, 700.0] {
+                let (info, ..) =
+                    play(&mut driver, &mut raster, &done(DoneTag::Pasted), (ms - at) / 1000.0, &silent, dpi, user);
+                strips.push(snap(&driver, info));
+                at = ms;
+            }
+            let mut driver = new_driver();
+            let (info, ..) = play(&mut driver, &mut raster, &rec("", PillMode::Command), 1.0, &silent, dpi, user);
+            strips.push(snap(&driver, info));
+            let mut at = 0.0;
+            for ms in [100.0, 200.0, 300.0, 450.0, 700.0, 1000.0, 1400.0] {
+                let (info, ..) =
+                    play(&mut driver, &mut raster, &rec("", PillMode::Command), (ms - at) / 1000.0, &speech, dpi, user);
+                strips.push(snap(&driver, info));
+                at = ms;
+            }
+            let (w, h, rgba) = grid(&strips, 8);
+            let path = directory.join(format!("{}_transition.png", style.id()));
+            write_png(&path, w, h, &rgba);
+            println!("{}", path.display());
+            set_paste_key("Shift+Alt+Z");
+            *SAY_PHRASE.lock().unwrap() = "paste clipboard".into();
         }
 
         /// Renders every pill state with the real GDI text but without a
@@ -4201,15 +4969,22 @@ mod win {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| std::env::temp_dir().join("spechy-pill-render"));
             std::fs::create_dir_all(&directory).unwrap();
+            // `remo`: 175 % DPI and the pill size from settings.json.
+            let remo = configured_scale();
             let configs: [(&str, f32, f32, i32); 6] = [
                 ("100", 1.0, 1.0, 1),
                 ("70", 1.0, 0.7, 1),
                 ("70-zoom4", 1.0, 0.7, 4),
-                ("remo", 1.75, 0.55, 1),
-                ("remo-light", 1.75, 0.55, 1),
+                ("remo", 1.75, remo, 1),
+                ("remo-light", 1.75, remo, 1),
                 ("x3", 3.0, 1.0, 1),
             ];
-            hint_comparison(&directory);
+            // Every style, files prefixed with its id (halftone_02-recording_remo.png).
+            for style in PillStyle::ALL {
+            STYLE.store(style.index(), Ordering::SeqCst);
+            let tag = style.id();
+            style_sheets(&directory, style);
+            hint_comparison(&directory, tag);
             let dark = |_: i32, _: i32| [0x17u8, 0x18, 0x1b];
             // A light document: every few rows a line of grey "text".
             let light = |x: i32, y: i32| {
@@ -4242,7 +5017,7 @@ mod win {
                     if let (Some(shot), Some(info)) = (shot, info) {
                         let (w, h, rgba) =
                             on_background(driver.pixels(), info.width, info.height, wall, zoom);
-                        let path = directory.join(format!("{shot}_{name}.png"));
+                        let path = directory.join(format!("{tag}_{shot}_{name}.png"));
                         write_png(&path, w, h, &rgba);
                         println!("{}", path.display());
                     }
@@ -4421,6 +5196,7 @@ mod win {
                 let mut driver = Driver::new();
                 shoot(&mut driver, &rec("", PillMode::Dictate), 0.08, &speech, Some("15-appear-mid"));
             }
+            }
         }
     }
 
@@ -4496,22 +5272,22 @@ mod linux {
     /// Pango text into coverage masks (A8 cairo images), cached.
     struct PangoRaster {
         window: gtk::Window,
-        sizes: (u32, u32, u32),
-        px: [f32; 2],
+        sizes: (u32, u32, u32, u32),
+        px: [f32; 3],
         extra: f32,
-        widths: [HashMap<String, f32>; 2],
-        masks: [HashMap<String, Rc<Mask>>; 2],
+        widths: [HashMap<String, f32>; 3],
+        masks: [HashMap<String, Rc<Mask>>; 3],
     }
 
     impl PangoRaster {
         fn new(window: gtk::Window) -> PangoRaster {
             PangoRaster {
                 window,
-                sizes: (0, 0, 0),
-                px: [TEXT_FONT, TAG_FONT],
+                sizes: (0, 0, 0, 0),
+                px: [TEXT_FONT, TAG_FONT, KEY_FONT],
                 extra: 1.0,
-                widths: [HashMap::new(), HashMap::new()],
-                masks: [HashMap::new(), HashMap::new()],
+                widths: [HashMap::new(), HashMap::new(), HashMap::new()],
+                masks: [HashMap::new(), HashMap::new(), HashMap::new()],
             }
         }
 
@@ -4535,13 +5311,13 @@ mod linux {
     }
 
     impl TextRaster for PangoRaster {
-        fn configure(&mut self, text_px: f32, tag_px: f32, tag_extra: f32) {
-            let key = (text_px.to_bits(), tag_px.to_bits(), tag_extra.to_bits());
+        fn configure(&mut self, text_px: f32, tag_px: f32, tag_extra: f32, key_px: f32) {
+            let key = (text_px.to_bits(), tag_px.to_bits(), tag_extra.to_bits(), key_px.to_bits());
             if key == self.sizes {
                 return;
             }
             self.sizes = key;
-            self.px = [text_px, tag_px];
+            self.px = [text_px, tag_px, key_px];
             self.extra = tag_extra;
             for map in &mut self.widths {
                 map.clear();
@@ -5160,6 +5936,8 @@ mod linux {
             )
             .unwrap();
             println!("layer shell: {}", layer_shell_supported());
+            // The clicks below aim at the cancel button: only the classic style has one.
+            STYLE.store(PillStyle::Classic.index(), Ordering::SeqCst);
 
             show(PillState::Idle);
             pump_for(500);
@@ -5301,6 +6079,13 @@ mod linux {
 
 // ------------------------------------------------------------------ API
 
+/// Shows `state`. A dictation (or anything else that sets a state) takes the pill
+/// over from the settings preview.
+pub fn set_state(state: PillState) {
+    PREVIEW.store(false, Ordering::SeqCst);
+    put_state(state);
+}
+
 #[cfg(windows)]
 pub fn init(
     on_cancel: impl Fn() + Send + 'static,
@@ -5309,18 +6094,19 @@ pub fn init(
     if STARTED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    // Start out at the size the user configured, so the first show is right.
-    let percent = crate::settings::current().pill_scale;
+    // Start out at the size and style the user configured, so the first show is right.
+    let settings = crate::settings::current();
     USER_SCALE.store(
-        percent.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT),
+        settings.pill_scale.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT),
         Ordering::SeqCst,
     );
+    STYLE.store(PillStyle::from_id(&settings.pill_style).index(), Ordering::SeqCst);
     win::make_dpi_aware();
     win::start(Box::new(on_cancel), Box::new(on_confirm))
 }
 
 #[cfg(windows)]
-pub fn set_state(state: PillState) {
+fn put_state(state: PillState) {
     let kind = kind_of(&state);
     let mut changed = true;
     if let Ok(mut guard) = state_cell().lock() {
@@ -5350,11 +6136,12 @@ pub fn init(
     if STARTED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    let percent = crate::settings::current().pill_scale;
+    let settings = crate::settings::current();
     USER_SCALE.store(
-        percent.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT),
+        settings.pill_scale.clamp(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT),
         Ordering::SeqCst,
     );
+    STYLE.store(PillStyle::from_id(&settings.pill_style).index(), Ordering::SeqCst);
     let result = linux::start(Box::new(on_cancel), Box::new(on_confirm));
     if result.is_err() {
         STARTED.store(false, Ordering::SeqCst);
@@ -5363,7 +6150,7 @@ pub fn init(
 }
 
 #[cfg(target_os = "linux")]
-pub fn set_state(state: PillState) {
+fn put_state(state: PillState) {
     let kind = kind_of(&state);
     let mut changed = true;
     if let Ok(mut guard) = state_cell().lock() {
@@ -5391,7 +6178,7 @@ pub fn init(
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn set_state(state: PillState) {
+fn put_state(state: PillState) {
     if let Ok(mut guard) = state_cell().lock() {
         *guard = state;
     }

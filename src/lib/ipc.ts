@@ -132,6 +132,8 @@ export interface Settings {
   showPillAlways: boolean;
   /** Pill size in percent of the base size (50..150). */
   pillScale: number;
+  /** Look of the pill, an id from `pill_styles` ("halftone", "classic", "line"). Older settings load as "halftone". */
+  pillStyle: string;
   dictationReminder: boolean;
   sounds: boolean;
   /** Mute other apps (music, videos) while the microphone records. */
@@ -263,6 +265,18 @@ export interface BoxOpening {
 }
 export interface RankUpResult { promotions: Promotion[]; state: EconomyState }
 /** Monday payout for a top three finish last week; already in `state.balance`. */
+/** One card in Settings > Pill: the real renderer's picture as a PNG data URL. */
+export interface PillStyleCard {
+  id: string;
+  name: string;
+  line: string;
+  /** Empty where the backend has no offscreen renderer (Linux). */
+  image: string;
+  /** Physical pixels, drawn for the device pixel ratio passed in. */
+  width: number;
+  height: number;
+}
+
 export interface WeeklyPayout { week: string; rank: number; coins: number; state: EconomyState }
 
 // ---------- Commands ----------
@@ -296,6 +310,11 @@ export const api = {
   startLocalServer: (modelId: string, port: number) => invoke<LocalServerStatus>("start_local_server", { modelId, port }),
   stopLocalServer: () => invoke<LocalServerStatus>("stop_local_server"),
   getAppVersion: () => invoke<string>("get_app_version"),
+  // pill look (Settings > Pill)
+  pillStyles: (dpr: number) => invoke<PillStyleCard[]>("pill_styles", { dpr }),
+  /** Shows the real pill for holdMs (0 ends it) at an unsaved size and style. */
+  pillPreview: (holdMs: number, scale?: number, style?: string) =>
+    invoke<void>("pill_preview", { holdMs, scale: scale ?? null, style: style ?? null }),
   // dictation control (UI buttons; hotkeys work without these)
   getState: () => invoke<DictationState>("get_state"),
   startDictation: (mode: DictationMode) => invoke<void>("start_dictation", { mode }),

@@ -53,6 +53,8 @@ pub fn run() {
             snake::snake_start,
             snake::snake_stop,
             commands::get_settings,
+            commands::pill_styles,
+            commands::pill_preview,
             commands::list_dictionary_suggestions,
             commands::accept_dictionary_suggestion,
             commands::dismiss_dictionary_suggestion,
@@ -173,6 +175,8 @@ pub fn run() {
             WindowEvent::Destroyed if window.label() == "main" => {
                 hotkey::set_suspended(false);
                 snake::stop_all();
+                // The settings preview of the pill ends with the window.
+                pill::preview_end();
             }
             _ => {}
         })

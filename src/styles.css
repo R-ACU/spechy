@@ -9,6 +9,7 @@
   --surface: #fbfaf8;       /* main content card */
   --surface-2: #f4f2ef;     /* list rows, hovered rows, stat cards */
   --surface-3: #ebe8e3;     /* active sidebar item, secondary buttons */
+  --pill-stage: #cfcbc3;    /* "desktop" behind the pill pictures in Settings > Pill */
   --border: #e6e2dc;
   --border-strong: #d8d3cb;
   --text: #1c1b19;
@@ -73,6 +74,7 @@
   --surface: #1c1b19;
   --surface-2: #242220;
   --surface-3: #2c2a27;
+  --pill-stage: #3a3834;
   --border: #2e2c29;
   --border-strong: #3a3835;
   --text: #f2efea;
@@ -273,6 +275,10 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 .set-secret-eye:hover { color: var(--text); }
 .set-key { display: flex; align-items: center; gap: 8px; }
 
+/* Settings > Pill: style cards (th-card look) with the native renderer's picture on a desktop-like stage. */
+.pl-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+.pl-stage { aspect-ratio: 16 / 8; display: flex; align-items: center; justify-content: center; background: var(--pill-stage); }
+.pl-stage img { display: block; max-width: 88%; height: auto; user-select: none; pointer-events: none; }
 .set-slider { display: flex; align-items: center; gap: 12px; }
 .set-slider-value { min-width: 44px; text-align: right; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .dev-keys { display: flex; gap: 6px; } /* Settings > Developer, dev builds only */

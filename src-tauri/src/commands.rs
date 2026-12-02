@@ -20,6 +20,67 @@ pub fn get_settings() -> Settings {
     crate::settings::current()
 }
 
+// ---------- Pill (Settings > Pill) ----------
+
+/// One style card: id, name, one line and the real renderer's picture as a PNG data URL.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PillStyleCard {
+    id: &'static str,
+    name: &'static str,
+    line: &'static str,
+    /// `data:image/png;base64,...`, empty where no offscreen renderer exists.
+    image: String,
+    /// Physical pixels of the picture and the device pixel ratio it was drawn for.
+    width: u32,
+    height: u32,
+}
+
+/// Every pill style for the settings cards, drawn for the page's device pixel ratio.
+#[tauri::command]
+pub async fn pill_styles(dpr: f32) -> Result<Vec<PillStyleCard>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine;
+        crate::pill::PillStyle::ALL
+            .into_iter()
+            .map(|style| {
+                let picture = crate::pill::style_card_png(style, dpr);
+                let (width, height, image) = match picture {
+                    Some((w, h, png)) => (
+                        w,
+                        h,
+                        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)),
+                    ),
+                    None => (0, 0, String::new()),
+                };
+                PillStyleCard { id: style.id(), name: style.name(), line: style.line(), image, width, height }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Shows the real pill for `hold_ms` (0 ends it now) with an unsaved size and style:
+/// the size slider and the style cards. Ignored while a dictation runs.
+#[tauri::command]
+pub fn pill_preview(hold_ms: u64, scale: Option<u32>, style: Option<String>) {
+    if hold_ms == 0 {
+        crate::pill::preview_end();
+        return;
+    }
+    if crate::pipeline::dictation_running() {
+        return;
+    }
+    if let Some(scale) = scale {
+        crate::pill::set_scale(scale);
+    }
+    if let Some(style) = style {
+        crate::pill::set_style(crate::pill::PillStyle::from_id(&style));
+    }
+    crate::pill::preview_show(hold_ms.min(30_000));
+}
+
 #[tauri::command]
 pub fn set_settings(app: tauri::AppHandle, settings: Settings) -> Result<Settings, String> {
     for (label, chord) in [

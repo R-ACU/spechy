@@ -362,6 +362,9 @@ pub struct Settings {
     pub show_pill_always: bool,
     /// Size of the pill in percent of the base size (100 = 195 x 52 px at 100 % DPI).
     pub pill_scale: u32,
+    /// Look of the pill: "halftone", "classic" or "line" (`pill::PillStyle`). Older settings
+    /// files without it load as "halftone".
+    pub pill_style: String,
     pub dictation_reminder: bool,
     pub sounds: bool,
     /// Mute other apps (music, videos) while the microphone records.
@@ -409,6 +412,7 @@ impl Default for Settings {
             launch_at_login: false,
             show_pill_always: false,
             pill_scale: 70,
+            pill_style: "halftone".into(),
             dictation_reminder: true,
             sounds: true,
             mute_while_dictating: false,
@@ -621,5 +625,23 @@ mod tests {
         assert_eq!(s.user_name, "x");
         assert_eq!(s.style.default_tone, "casual");
         assert!(s.style.keep_fillers);
+    }
+
+    #[test]
+    fn settings_from_before_pill_styles_load_as_halftone_and_keep_the_size() {
+        // 0.1.18 and before had no `pillStyle`.
+        let raw = r#"{"userName":"x","pillScale":55,"showPillAlways":true,"liveTranscript":true}"#;
+        let s: Settings = serde_json::from_str(raw).expect("old settings.json must load");
+        assert_eq!(s.pill_style, "halftone");
+        assert_eq!(crate::pill::PillStyle::from_id(&s.pill_style), crate::pill::PillStyle::Halftone);
+        assert_eq!(s.pill_scale, 55);
+        assert!(s.show_pill_always && s.live_transcript);
+        // Saved again, the style is stored and comes back.
+        let mut s = s;
+        s.pill_style = "classic".into();
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.pill_style, "classic");
+        assert_eq!(back.pill_scale, 55);
+        assert_eq!(Settings::default().pill_style, "halftone");
     }
 }

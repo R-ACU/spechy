@@ -28,6 +28,7 @@ export const defaultSettings: Settings = {
   launchAtLogin: false,
   showPillAlways: false,
   pillScale: 70,
+  pillStyle: "halftone",
   dictationReminder: true,
   sounds: true,
   muteWhileDictating: false,
