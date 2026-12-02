@@ -139,12 +139,29 @@ pub struct UpdateInfo {
     version: String,
     available: bool,
     download_url: String,
+    /// Markdown body of the GitHub release ("what's new"), capped; None when the release has no text.
+    notes: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
     assets: Vec<Asset>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+/// Longest release text passed to the app. GitHub allows 125 000 characters; the app shows a few lines.
+const NOTES_MAX_CHARS: usize = 20_000;
+
+/// Trims the release body and cuts it at a character boundary; blank text becomes None.
+fn release_notes(body: Option<&str>) -> Option<String> {
+    let text = body?.trim();
+    if text.is_empty() { return None; }
+    Some(match text.char_indices().nth(NOTES_MAX_CHARS) {
+        Some((cut, _)) => text[..cut].to_owned(),
+        None => text.to_owned(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -166,7 +183,7 @@ fn version_parts(version: &str) -> Result<[u64; 3], String> {
 pub fn check(current: &str) -> Result<UpdateInfo, String> {
     // The releases carry a Windows installer only; Linux builds come from source.
     #[cfg(not(windows))]
-    return Ok(UpdateInfo { available: false, version: current.trim_start_matches('v').into(), download_url: String::new() });
+    return Ok(UpdateInfo { available: false, version: current.trim_start_matches('v').into(), download_url: String::new(), notes: None });
     #[cfg(windows)]
     check_windows(current)
 }
@@ -188,6 +205,7 @@ fn check_windows(current: &str) -> Result<UpdateInfo, String> {
         available: version_parts(&release.tag_name)? > version_parts(current)?,
         version: release.tag_name.trim_start_matches('v').into(),
         download_url: asset.browser_download_url.clone(),
+        notes: release_notes(release.body.as_deref()),
     })
 }
 
@@ -225,6 +243,31 @@ mod tests {
         std::fs::write(&path, b"modified").unwrap();
         assert!(verify(&path, &hash).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn release_notes_are_trimmed_capped_and_optional() {
+        assert_eq!(release_notes(None), None);
+        assert_eq!(release_notes(Some("  
+ ")), None);
+        assert_eq!(release_notes(Some("
+## New
+- A
+")).as_deref(), Some("## New
+- A"));
+        let long = "ä".repeat(NOTES_MAX_CHARS + 50);
+        let cut = release_notes(Some(&long)).unwrap();
+        assert_eq!(cut.chars().count(), NOTES_MAX_CHARS);
+        let release: Release = serde_json::from_str(r#"{"tag_name":"v0.1.19","assets":[],"body":null}"#).unwrap();
+        assert_eq!(release_notes(release.body.as_deref()), None);
+        let release: Release = serde_json::from_str(r#"{"tag_name":"v0.1.19","assets":[]}"#).unwrap();
+        assert!(release.body.is_none());
+    }
+    #[test]
+    #[ignore = "Asks GitHub for the latest release; checks that its notes arrive"]
+    fn latest_release_carries_notes() {
+        let info = check("0.0.0").unwrap();
+        println!("{} available={} notes={:?}", info.version, info.available, info.notes.as_deref().map(|n| &n[..n.len().min(200)]));
+        assert!(info.notes.is_some());
     }
     #[test]
     fn compares_versions_numerically_and_rejects_invalid_releases() {

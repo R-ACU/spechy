@@ -1,13 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Bell, BellOff, Download, X } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { api } from "../lib/ipc";
 import { useStore } from "../lib/store";
+import { highlights, parseReleaseNotes } from "../lib/releaseNotes";
 import { IconButton } from "./ui";
 
 export default function UpdateNotifications() {
   const { navigate } = useStore();
   const [version, setVersion] = useState<string | null>(null);
+  const [notes, setNotes] = useState<string | null>(null);
+  const points = useMemo(() => highlights(parseReleaseNotes(notes), 3), [notes]);
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
   const [ringing, setRinging] = useState(false);
@@ -33,6 +36,7 @@ export default function UpdateNotifications() {
         if (cancelled) return;
         setFailed(false);
         setVersion(update.available ? update.version : null);
+        setNotes(update.available ? update.notes ?? null : null);
         if (update.available) {
           try {
             if (localStorage.getItem("spechy.notifiedUpdate") !== update.version) {
@@ -95,6 +99,13 @@ export default function UpdateNotifications() {
       </button> : <div className="notification-empty">
         <span className="notification-icon"><BellOff size={16} /></span>
         <span className="notification-text"><strong>{failed ? "Could not check for updates" : "No new updates"}</strong><span>{failed ? "Spechy tries again in a while." : "You will see new versions here."}</span></span>
+      </div>}
+      {version && points.items.length > 0 && <div className="notification-notes">
+        <div className="notification-notes-label">What's new</div>
+        <ul>{points.items.map((item, index) => <li key={index}>{item}</li>)}</ul>
+        <button type="button" className="notification-link" onClick={showUpdates}>
+          {points.total > points.items.length ? `See all ${points.total}` : "See all"}<ArrowRight size={14} />
+        </button>
       </div>}
       {!version && <button ref={action} type="button" className="notification-link" onClick={showUpdates}>Open Updates<ArrowRight size={14} /></button>}
     </div>}

@@ -16,6 +16,9 @@ export interface DictationState {
   startedAtMs: number;
 }
 
+/** Result of check_for_updates. `notes` is the GitHub release text (Markdown), absent when the release has none. */
+export interface UpdateInfo { version: string; available: boolean; downloadUrl: string; notes?: string | null }
+
 export interface Toast { kind: "info" | "error" | "success"; message: string }
 
 export interface Hotkeys { pushToTalk: string; handsFree: string; command: string; prompt: string; pasteLast: string }
@@ -363,7 +366,7 @@ export const api = {
   copyToClipboard: (text: string) => invoke<void>("copy_to_clipboard", { text }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   // window
-  checkForUpdates: () => invoke<{ version: string; available: boolean; downloadUrl: string }>("check_for_updates"),
+  checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
   downloadUpdate: (onProgress: (progress: { downloaded: number; total: number | null }) => void) => {
     const channel = new Channel<{ downloaded: number; total: number | null }>();
     channel.onmessage = onProgress;

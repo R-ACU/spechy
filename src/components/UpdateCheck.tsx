@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertCircle, CheckCircle2, Download, LoaderCircle, RefreshCw } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { api, events, DICTATION_RUNNING } from "../lib/ipc";
 import { safe } from "../lib/fallback";
+import { parseReleaseNotes, type Block } from "../lib/releaseNotes";
 import { Button } from "./ui";
+import { ReleaseNotes } from "./ReleaseNotes";
 
 type Tone = "neutral" | "busy" | "ok" | "available" | "error";
 
@@ -16,6 +18,8 @@ export interface UpdateView {
   progress?: number | null;
   action?: { label: string; primary: boolean; icon?: "refresh" | "download"; onClick: () => void; disabled?: boolean };
   current: string;
+  /** "What's new" of the offered version, from its GitHub release. Left out when there is no text. */
+  notes?: { version: string; blocks: Block[] };
 }
 
 const ICONS: Record<Tone, ReactNode> = {
@@ -28,12 +32,24 @@ const ICONS: Record<Tone, ReactNode> = {
 
 export function UpdateCard({ view }: { view: UpdateView }) {
   const { tone, title, detail, progress, action, current } = view;
+  const notes = view.notes?.blocks.length ? view.notes : undefined;
+  const button = action && <Button
+    variant={action.primary ? "primary" : "secondary"}
+    size="sm"
+    className="upd-action"
+    disabled={action.disabled}
+    onClick={action.onClick}
+  >
+    {action.icon === "download" && <Download size={15} />}
+    {action.icon === "refresh" && <RefreshCw size={14} />}
+    {action.label}
+  </Button>;
   return <section className="help-card upd" id="spechy-updates" tabIndex={-1}>
     <div className="upd-head">
       <h2 className="help-title">Updates</h2>
       {current && <span className="upd-version">Version {current}</span>}
     </div>
-    <div className={`upd-status ${tone}`}>
+    <div className={`upd-status ${tone} ${notes ? "has-notes" : ""}`}>
       <span className="upd-icon" aria-hidden="true">{ICONS[tone]}</span>
       <div className="upd-text" role="status">
         <div className="upd-title">{title}</div>
@@ -42,18 +58,10 @@ export function UpdateCard({ view }: { view: UpdateView }) {
           role="progressbar" aria-label="Update download" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress ?? undefined}>
           <div className="progress-fill" style={progress === null ? undefined : { width: `${progress}%` }} />
         </div>}
+        {notes && <ReleaseNotes blocks={notes.blocks} version={notes.version} />}
+        {notes && button && <div className="upd-foot">{button}</div>}
       </div>
-      {action && <Button
-        variant={action.primary ? "primary" : "secondary"}
-        size="sm"
-        className="upd-action"
-        disabled={action.disabled}
-        onClick={action.onClick}
-      >
-        {action.icon === "download" && <Download size={15} />}
-        {action.icon === "refresh" && <RefreshCw size={14} />}
-        {action.label}
-      </Button>}
+      {!notes && button}
     </div>
     <p className="upd-note">Updates install in the background. Spechy briefly closes and restarts, your settings and history are kept.</p>
   </section>;
@@ -158,6 +166,9 @@ export default function UpdateCheck() {
   const busy = checking || downloading || installing;
   const tauri = isTauri();
   const next = ready || result?.version || "";
+  const blocks = useMemo(() => parseReleaseNotes(result?.notes), [result?.notes]);
+  // Notes belong to the release the check found; a download from an earlier check may be another version.
+  const notesFor = (version: string) => (result && result.version === version && blocks.length ? { version, blocks } : undefined);
 
   const view: UpdateView = (() => {
     const failure = error || downloadError;
@@ -184,12 +195,14 @@ export default function UpdateCheck() {
       tone: "available", current, title: `Spechy ${ready} is ready`,
       detail: "Downloaded and verified. Install it now to restart into the new version.",
       action: { label: "Update now", primary: true, icon: "download", onClick: () => void install(), disabled: busy },
+      notes: notesFor(ready),
     };
     if (checking) return { tone: "busy", current, title: "Checking for updates", detail: "This takes a few seconds." };
     if (result?.available) return {
       tone: "available", current, title: `Spechy ${result.version} is available`,
       detail: current ? `You have version ${current}.` : "A new version is ready to download.",
       action: { label: "Update now", primary: true, icon: "download", onClick: () => void download(), disabled: busy },
+      notes: notesFor(result.version),
     };
     if (result) return {
       tone: "ok", current, title: "You are up to date",

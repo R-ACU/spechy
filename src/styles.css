@@ -658,6 +658,25 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 @keyframes notification-ring { 0%, 100% { transform: rotate(0); } 25% { transform: rotate(16deg); } 55% { transform: rotate(-12deg); } 80% { transform: rotate(6deg); } }
 @keyframes notification-enter { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
 @media (prefers-reduced-motion: reduce) { .notification-ring, .notification-panel { animation: none; } }
+/* What's new before an update: the GitHub release notes in Help > Updates (above Update now) and in the bell. */
+.upd-status.has-notes { align-items: flex-start; }
+.rn { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); font-size: 13px; line-height: 1.5; color: var(--text-2); overflow-wrap: anywhere; }
+.rn-label { margin-bottom: 8px; font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); }
+.rn-heading { margin: 14px 0 6px; font-size: 13px; font-weight: 600; color: var(--text); }
+.rn-label + .rn-heading { margin-top: 0; }
+.rn-heading.minor { font-size: 12.5px; color: var(--text-2); }
+.rn-list { margin: 0 0 10px; padding: 0 0 0 18px; display: flex; flex-direction: column; gap: 6px; }
+.rn-list li::marker, .notification-notes li::marker { color: var(--text-3); }
+.rn strong { font-weight: 600; color: var(--text); }
+.rn-paragraph { margin: 0 0 10px; }
+.rn-code { padding: 1px 5px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.92em; background: var(--surface-3); color: var(--text); }
+.rn-link { color: var(--text); text-decoration: underline; text-decoration-color: var(--text-3); text-underline-offset: 2px; transition: text-decoration-color 120ms var(--ease); }
+.rn-link:hover { text-decoration-color: var(--text); }
+.upd-foot { display: flex; margin-top: 6px; }
+.notification-notes { margin: 4px 4px 0; padding-top: 10px; border-top: 1px solid var(--border); }
+.notification-notes-label { padding: 0 6px 6px; font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); }
+.notification-notes ul { margin: 0; padding: 0 8px 0 24px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; line-height: 1.4; color: var(--text-2); }
+.notification-notes .notification-link { margin-top: 10px; }
 
 /* ============================================================ Local model library */
 .pv-local { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
