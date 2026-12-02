@@ -629,7 +629,8 @@ fn spawn_partial_loop(generation: u64) {
             crate::stt::SttRequest {
                 wav: &wav,
                 language: settings.spoken_language(),
-                vocabulary: &vocabulary,
+                vocabulary: &vocabulary.words,
+                short_vocabulary: &vocabulary.short,
                 partial: true,
             },
             Some(&context),
@@ -723,13 +724,19 @@ fn spawn_segment_loop(generation: u64) {
 /// seeds the transcriber so names and sentences carry across a cut.
 fn transcribe_wav(
     settings: &crate::model::Settings,
-    vocabulary: &[String],
+    vocabulary: &Vocabulary,
     wav: &[u8],
     context: &str,
 ) -> Result<String, String> {
     crate::stt::transcribe_with_context(
         &settings.providers,
-        crate::stt::SttRequest { wav, language: settings.spoken_language(), vocabulary, partial: false },
+        crate::stt::SttRequest {
+            wav,
+            language: settings.spoken_language(),
+            vocabulary: &vocabulary.words,
+            short_vocabulary: &vocabulary.short,
+            partial: false,
+        },
         Some(context),
     )
 }
@@ -750,7 +757,7 @@ fn audible_part(wav: &[u8]) -> Option<(Vec<u8>, bool)> {
 fn transcribe_part(
     wav: &[u8],
     settings: &crate::model::Settings,
-    vocabulary: &[String],
+    vocabulary: &Vocabulary,
     context: &str,
 ) -> Result<String, String> {
     let Some((audible, suspicious)) = audible_part(wav) else {
@@ -765,7 +772,7 @@ fn transcribe_part(
 fn transcribe_parts(
     parts: &mut [Part],
     settings: &crate::model::Settings,
-    vocabulary: &[String],
+    vocabulary: &Vocabulary,
 ) -> Result<String, String> {
     for index in 0..parts.len() {
         if let Part::Audio(wav) = &parts[index] {
@@ -790,6 +797,11 @@ const FILE_EXTENSIONS: &[&str] = &[
 
 /// The token looks like a link or a bare domain. Surrounding punctuation the
 /// transcriber may have glued on is ignored for the check.
+/// A file extension from FILE_EXTENSIONS ("rs", "md"), without the dot.
+pub(crate) fn is_file_extension(ext: &str) -> bool {
+    FILE_EXTENSIONS.contains(&ext)
+}
+
 fn is_urlish(token: &str) -> bool {
     let t = token.trim_matches(|c: char| c.is_ascii_punctuation());
     if t.len() < 4 {
@@ -1169,16 +1181,23 @@ fn finish(
     deliver(&raw, &settings, delivery)
 }
 
-/// Whisper vocabulary: the dictionary words, then the names read from the screen for this
-/// dictation (`screen_context.rs`; none when nothing was read, then it is as before).
-fn vocabulary_for(dictionary: &[crate::model::DictionaryEntry], generation: u64) -> Vec<String> {
-    let mut vocabulary: Vec<String> = dictionary.iter().map(|d| d.word.clone()).collect();
+/// What the transcriber gets as spelling hints.
+struct Vocabulary {
+    /// The dictionary words, then the names read from the screen for this dictation
+    /// (`screen_context.rs`; none when nothing was read, then it is as before).
+    words: Vec<String>,
+    /// A few screen terms for clips too short for the whole list (`stt::SttRequest`).
+    short: Vec<String>,
+}
+
+fn vocabulary_for(dictionary: &[crate::model::DictionaryEntry], generation: u64) -> Vocabulary {
+    let mut words: Vec<String> = dictionary.iter().map(|d| d.word.clone()).collect();
     for term in crate::screen_context::terms(generation) {
-        if !vocabulary.iter().any(|v| v.eq_ignore_ascii_case(&term)) {
-            vocabulary.push(term);
+        if !words.iter().any(|v| v.eq_ignore_ascii_case(&term)) {
+            words.push(term);
         }
     }
-    vocabulary
+    Vocabulary { words, short: crate::screen_context::short_terms(generation) }
 }
 
 /// Where and how a transcript ends up once it exists.
@@ -1474,7 +1493,8 @@ pub fn retry(id: &str, into_target: bool) -> Result<(), String> {
         let started = Instant::now();
         let settings = crate::settings::current();
         let dictionary = crate::db::list_dictionary().unwrap_or_default();
-        let vocabulary: Vec<String> = dictionary.iter().map(|d| d.word.clone()).collect();
+        // A retry has no screen of its own any more: the dictionary only.
+        let vocabulary = Vocabulary { words: dictionary.iter().map(|d| d.word.clone()).collect(), short: Vec::new() };
 
         let raw = match transcribe_parts(&mut pending.parts, &settings, &vocabulary) {
             Ok(raw) => raw,
@@ -1612,7 +1632,9 @@ mod tests {
         };
         let dictionary = vec![entry("Spechy"), entry("AI-OS")];
         // A generation no capture ever ran for.
-        assert_eq!(vocabulary_for(&dictionary, u64::MAX - 7), ["Spechy", "AI-OS"]);
+        let vocabulary = vocabulary_for(&dictionary, u64::MAX - 7);
+        assert_eq!(vocabulary.words, ["Spechy", "AI-OS"]);
+        assert!(vocabulary.short.is_empty());
     }
 
     #[test]
@@ -1703,7 +1725,7 @@ mod tests {
         let settings = custom_settings("http://127.0.0.1:9/v1");
         let mut parts = vec![Part::Text("first minute".into()), Part::Audio(loud_wav())];
         let before = parts.clone();
-        assert!(transcribe_parts(&mut parts, &settings, &[]).is_err());
+        assert!(transcribe_parts(&mut parts, &settings, &Vocabulary { words: Vec::new(), short: Vec::new() }).is_err());
         assert_eq!(parts, before);
     }
 
@@ -1713,7 +1735,7 @@ mod tests {
         let settings = custom_settings("http://127.0.0.1:9/v1");
         let silent = crate::audio::encode_wav(&vec![0; 16000]);
         let mut parts = vec![Part::Text("real".into()), Part::Audio(silent)];
-        let raw = transcribe_parts(&mut parts, &settings, &[]).unwrap();
+        let raw = transcribe_parts(&mut parts, &settings, &Vocabulary { words: Vec::new(), short: Vec::new() }).unwrap();
         assert_eq!(raw, "real");
     }
 
@@ -1772,7 +1794,7 @@ mod tests {
     fn a_retry_joins_the_kept_text_and_the_new_transcripts_in_order() {
         let settings = custom_settings(&fake_server("second part", 2));
         let mut parts = vec![Part::Audio(loud_wav()), Part::Text("middle".into()), Part::Audio(loud_wav())];
-        let raw = transcribe_parts(&mut parts, &settings, &[]).unwrap();
+        let raw = transcribe_parts(&mut parts, &settings, &Vocabulary { words: Vec::new(), short: Vec::new() }).unwrap();
         assert_eq!(raw, "second part middle second part");
         assert!(parts.iter().all(|part| matches!(part, Part::Text(_))));
     }
@@ -1867,7 +1889,7 @@ mod tests {
         });
         let settings = custom_settings(&format!("http://{address}/v1"));
         let mut parts = vec![Part::Text("Der Kunde heisst Giovanni.".into()), Part::Audio(loud_wav())];
-        let raw = transcribe_parts(&mut parts, &settings, &[]).unwrap();
+        let raw = transcribe_parts(&mut parts, &settings, &Vocabulary { words: Vec::new(), short: Vec::new() }).unwrap();
         assert_eq!(raw, "Der Kunde heisst Giovanni. zweiter Teil");
         let request = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(request.contains("Giovanni"), "the earlier text was not sent as prompt context");

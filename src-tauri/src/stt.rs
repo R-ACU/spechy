@@ -24,6 +24,9 @@ pub struct SttRequest<'a> {
     pub language: Option<&'a str>,
     /// Dictionary words handed to the model as a vocabulary hint.
     pub vocabulary: &'a [String],
+    /// A few screen terms for clips shorter than PROMPT_MIN_AUDIO_SECS, where the
+    /// whole vocabulary stays out of the prompt (`screen_context::short_terms`).
+    pub short_vocabulary: &'a [String],
     /// Partial requests come from the live transcript while recording.
     pub partial: bool,
 }
@@ -160,13 +163,13 @@ fn prompt_parts(language: Option<&str>, vocabulary: &[String], context: Option<&
     (full, sentence)
 }
 
-/// The vocabulary that goes into a Whisper prompt for this audio: none for
-/// short clips (see PROMPT_MIN_AUDIO_SECS).
+/// The vocabulary that goes into a Whisper prompt for this audio: for short clips
+/// (see PROMPT_MIN_AUDIO_SECS) only the few screen terms of `short_vocabulary`.
 fn prompt_vocabulary<'a>(req: &SttRequest<'a>) -> &'a [String] {
     if wav_seconds(req.wav) >= PROMPT_MIN_AUDIO_SECS {
         req.vocabulary
     } else {
-        &[]
+        req.short_vocabulary
     }
 }
 
@@ -246,7 +249,7 @@ pub fn transcribe_with_context(
         req.language,
         providers.stt_provider
     );
-    let retry_req = SttRequest { wav: req.wav, language: req.language, vocabulary: &[], partial: false };
+    let retry_req = SttRequest { wav: req.wav, language: req.language, vocabulary: &[], short_vocabulary: &[], partial: false };
     match transcribe_once(&retry_providers, &retry_req, None) {
         Ok(retry) => {
             let left = foreign_letters(&retry);
@@ -781,9 +784,15 @@ mod tests {
         let vocabulary = words(&["Spechy"]);
         let short = vec![0u8; 44 + 32_000 * 3];
         let long = vec![0u8; 44 + 32_000 * 11];
-        let short_req = SttRequest { wav: &short, language: Some("de"), vocabulary: &vocabulary, partial: false };
-        let long_req = SttRequest { wav: &long, language: Some("de"), vocabulary: &vocabulary, partial: false };
+        let short_req = SttRequest { wav: &short, language: Some("de"), vocabulary: &vocabulary, short_vocabulary: &[], partial: false };
+        let long_req = SttRequest { wav: &long, language: Some("de"), vocabulary: &vocabulary, short_vocabulary: &[], partial: false };
         assert!(prompt_vocabulary(&short_req).is_empty());
+        assert_eq!(prompt_vocabulary(&long_req), vocabulary.as_slice());
+        // Short clips get only the few screen terms, long ones the whole vocabulary.
+        let few = words(&["Kowalczyk"]);
+        let short_req = SttRequest { wav: &short, language: Some("de"), vocabulary: &vocabulary, short_vocabulary: &few, partial: false };
+        let long_req = SttRequest { wav: &long, language: Some("de"), vocabulary: &vocabulary, short_vocabulary: &few, partial: false };
+        assert_eq!(prompt_vocabulary(&short_req), few.as_slice());
         assert_eq!(prompt_vocabulary(&long_req), vocabulary.as_slice());
     }
 
@@ -836,7 +845,7 @@ mod tests {
     #[test]
     fn openrouter_instruction_carries_terms_and_context() {
         let list = words(&["Spechy"]);
-        let req = SttRequest { wav: &[], language: Some("de"), vocabulary: &list, partial: false };
+        let req = SttRequest { wav: &[], language: Some("de"), vocabulary: &list, short_vocabulary: &[], partial: false };
         let text = openrouter_instruction(&req, Some("Vorher gesagt."));
         assert!(text.contains("The language is de."));
         assert!(text.contains("spell them exactly like this: Spechy."));

@@ -1,43 +1,97 @@
-//! Screen context: names, file names and terms from the window a dictation goes into, so
-//! they come out spelled the way the screen shows them ("wispr-flow-2026-11.md", "Qwen").
+//! Screen context: names, file names and terms from the window a dictation goes into and
+//! from the windows the user looked at in the last minutes, so they come out spelled the
+//! way the screen shows them ("wispr-flow-2026-11.md", "Qwen", a name read in the browser).
 //!
 //! At dictation start Spechy reads, once and on its own thread, the window title, the
 //! text of the focused field and the visible names in the window (Windows UI Automation,
-//! time limit `BUDGET`), picks the rare-looking words (`extract_terms`) and keeps only those
-//! in memory: per dictation and a small cache per app (`APP_CACHE`), never on disk, never
-//! in the log. The dictation never waits for it; a missing result changes nothing.
-//! The terms go to the Whisper vocabulary and the cleanup prompt.
+//! time limit `BUDGET`). When the user switches windows (`foreground`, a WinEvent hook, no
+//! polling), the window just left is read once the same way (`SEEN_BUDGET`): its title, and
+//! the visible names of native apps; browsers and other Chromium apps give their title only,
+//! because a page read keeps Chrome's accessibility tree alive for good. The rare-looking
+//! words (`extract_terms`) go into a small store of recently seen terms (`RECENT`, at most
+//! `RECENT_MAX`, gone after `RECENT_FOR`), RAM only, never on disk, never in the log. A
+//! dictation gets the terms of its own window plus the recently seen ones, newest and most
+//! frequent first (`rank`); it never waits for them. They go to the Whisper vocabulary (a
+//! few of them also to short clips, `short_terms`) and to the cleanup prompt.
 //!
 //! The same UIA thread also answers `field_state` (was the paste target a text field?)
 //! and watches the field for a moment after a paste (`watch_corrections`): when the user
 //! changes exactly one word Spechy wrote, the pair is offered as a dictionary entry.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// At most this many terms per dictation.
 pub const MAX_TERMS: usize = 30;
-/// Cached terms per app and number of apps kept.
-const CACHE_PER_APP: usize = 40;
-const CACHE_APPS: usize = 12;
+/// At most this many terms for a short clip's Whisper prompt.
+pub const SHORT_TERMS: usize = 8;
+/// Of those, at most this many from the window the dictation goes into.
+const SHORT_FROM_CURRENT: usize = 3;
 /// Results of the last few dictations.
 const KEEP_RESULTS: usize = 4;
+/// Terms kept from windows seen recently, and for how long.
+const RECENT_MAX: usize = 100;
+const RECENT_FOR: Duration = Duration::from_secs(5 * 60);
 
-/// Terms found for recent dictations: (generation, terms).
-static RESULTS: Mutex<VecDeque<(u64, Vec<String>)>> = Mutex::new(VecDeque::new());
-/// Terms seen per app (process name), newest first. RAM only.
-static APP_CACHE: Mutex<Option<HashMap<String, VecDeque<String>>>> = Mutex::new(None);
+/// The "Use screen context" setting, mirrored for the foreground hook.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Terms of the window each recent dictation went into: (generation, terms with their look).
+static RESULTS: Mutex<VecDeque<(u64, Vec<(String, u32)>)>> = Mutex::new(VecDeque::new());
+/// Terms from windows seen in the last RECENT_FOR. RAM only.
+static RECENT: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
 
-/// The terms for a dictation, empty when none were found (or not yet).
-pub fn terms(generation: u64) -> Vec<String> {
-    RESULTS
-        .lock()
-        .ok()
-        .and_then(|r| r.iter().find(|(g, _)| *g == generation).map(|(_, t)| t.clone()))
-        .unwrap_or_default()
+/// One recently seen term.
+#[derive(Debug, Clone)]
+struct Seen {
+    term: String,
+    /// `score`: 3 identifier or file name, 1 name.
+    look: u32,
+    /// Windows it was read in.
+    count: u32,
+    last: Instant,
 }
 
-fn store(generation: u64, terms: Vec<String>) {
+/// Follow the "Use screen context" setting: on starts the foreground hook (once), off
+/// forgets everything seen.
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::SeqCst);
+    if on {
+        #[cfg(windows)]
+        foreground::start();
+    } else if let Ok(mut recent) = RECENT.lock() {
+        recent.clear();
+    }
+}
+
+fn enabled() -> bool {
+    ENABLED.load(Ordering::SeqCst)
+}
+
+/// The terms for a dictation: its window's terms plus the recently seen ones, ranked,
+/// at most MAX_TERMS. Empty when no capture ran for it (setting off, command mode).
+pub fn terms(generation: u64) -> Vec<String> {
+    match current_terms(generation) {
+        Some(current) => rank(&current, &recent_snapshot(), Instant::now(), MAX_TERMS),
+        None => Vec::new(),
+    }
+}
+
+/// The few terms a short clip's Whisper prompt gets (see `stt::PROMPT_MIN_AUDIO_SECS`):
+/// the top SHORT_FROM_CURRENT of the dictation's window, then the newest seen elsewhere.
+pub fn short_terms(generation: u64) -> Vec<String> {
+    match current_terms(generation) {
+        Some(current) => pick_short(&current, &recent_snapshot(), Instant::now()),
+        None => Vec::new(),
+    }
+}
+
+fn current_terms(generation: u64) -> Option<Vec<(String, u32)>> {
+    RESULTS.lock().ok()?.iter().find(|(g, _)| *g == generation).map(|(_, t)| t.clone())
+}
+
+fn store(generation: u64, terms: Vec<(String, u32)>) {
     if let Ok(mut r) = RESULTS.lock() {
         r.retain(|(g, _)| *g != generation);
         r.push_back((generation, terms));
@@ -47,29 +101,89 @@ fn store(generation: u64, terms: Vec<String>) {
     }
 }
 
-/// Merge fresh terms into the app's cache and return fresh plus remembered ones.
-fn with_app_cache(process: &str, fresh: Vec<String>) -> Vec<String> {
-    let Ok(mut guard) = APP_CACHE.lock() else { return fresh };
-    let cache = guard.get_or_insert_with(HashMap::new);
-    if !cache.contains_key(process) && cache.len() >= CACHE_APPS {
-        // Forget an arbitrary app; the cache is a convenience, not a record.
-        if let Some(key) = cache.keys().next().cloned() {
-            cache.remove(&key);
+#[cfg_attr(not(windows), allow(dead_code))]
+fn recent_len() -> usize {
+    RECENT.lock().map(|r| r.len()).unwrap_or(0)
+}
+
+fn recent_snapshot() -> Vec<Seen> {
+    RECENT.lock().map(|r| r.clone()).unwrap_or_default()
+}
+
+/// Add terms read from a window to the recently seen ones.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remember(found: &[(String, u32)], now: Instant) {
+    if let Ok(mut recent) = RECENT.lock() {
+        remember_in(&mut recent, found, now);
+    }
+}
+
+fn remember_in(recent: &mut Vec<Seen>, found: &[(String, u32)], now: Instant) {
+    recent.retain(|s| now.saturating_duration_since(s.last) < RECENT_FOR);
+    for (term, look) in found {
+        match recent.iter_mut().find(|s| s.term.eq_ignore_ascii_case(term)) {
+            Some(s) => {
+                s.count += 1;
+                s.last = now;
+                s.look = s.look.max(*look);
+                s.term = term.clone();
+            }
+            None => recent.push(Seen { term: term.clone(), look: *look, count: 1, last: now }),
         }
     }
-    let entry = cache.entry(process.to_string()).or_default();
-    for term in fresh.iter().rev() {
-        entry.retain(|t| !t.eq_ignore_ascii_case(term));
-        entry.push_front(term.clone());
+    if recent.len() > RECENT_MAX {
+        // The oldest go first.
+        recent.sort_by(|a, b| b.last.cmp(&a.last));
+        recent.truncate(RECENT_MAX);
     }
-    entry.truncate(CACHE_PER_APP);
-    let mut out = fresh;
-    for t in entry.iter() {
-        if out.len() >= MAX_TERMS {
+}
+
+/// Newer, more frequent and identifier-like terms first; expired ones never.
+fn recent_weight(s: &Seen, now: Instant) -> Option<u32> {
+    let age = now.saturating_duration_since(s.last);
+    if age >= RECENT_FOR {
+        return None;
+    }
+    // 10 for just now, down to 0 at RECENT_FOR.
+    let fresh = ((RECENT_FOR - age).as_secs() * 10 / RECENT_FOR.as_secs()) as u32;
+    Some(fresh * 4 + s.look * 3 + s.count.min(5) * 2)
+}
+
+fn recent_ranked(recent: &[Seen], now: Instant) -> Vec<&Seen> {
+    let mut list: Vec<(&Seen, u32)> = recent.iter().filter_map(|s| recent_weight(s, now).map(|w| (s, w))).collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.last.cmp(&a.0.last)));
+    list.into_iter().map(|(s, _)| s).collect()
+}
+
+/// The dictation's own window first (at most two thirds of the list while recently seen
+/// terms can fill the rest), then the recently seen ones.
+fn rank(current: &[(String, u32)], recent: &[Seen], now: Instant, max: usize) -> Vec<String> {
+    let others: Vec<&Seen> = recent_ranked(recent, now)
+        .into_iter()
+        .filter(|s| !current.iter().any(|(c, _)| c.eq_ignore_ascii_case(&s.term)))
+        .collect();
+    let current_share = (max * 2 / 3).max(max.saturating_sub(others.len()));
+    let mut out: Vec<String> = current.iter().take(current_share).map(|(t, _)| t.clone()).collect();
+    for s in others {
+        if out.len() >= max {
             break;
         }
-        if !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
-            out.push(t.clone());
+        out.push(s.term.clone());
+    }
+    out
+}
+
+/// The short clip's few terms: the window's best, then the newest seen elsewhere.
+fn pick_short(current: &[(String, u32)], recent: &[Seen], now: Instant) -> Vec<String> {
+    let mut out: Vec<String> = current.iter().take(SHORT_FROM_CURRENT).map(|(t, _)| t.clone()).collect();
+    let mut newest: Vec<&Seen> = recent.iter().filter(|s| recent_weight(s, now).is_some()).collect();
+    newest.sort_by(|a, b| b.last.cmp(&a.last).then(b.look.cmp(&a.look)).then(b.count.cmp(&a.count)));
+    for s in newest {
+        if out.len() >= SHORT_TERMS {
+            break;
+        }
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(&s.term)) {
+            out.push(s.term.clone());
         }
     }
     out
@@ -84,7 +198,24 @@ const UI_WORDS: &[&str] = &[
     "datei", "bearbeiten", "ansicht", "hilfe", "fenster", "einstellungen", "suchen", "schließen", "minimieren",
     "maximieren", "wiederherstellen", "start", "zurück", "neu", "öffnen", "speichern", "teilen", "mehr", "the",
     "this", "that", "and", "der", "die", "das", "und", "windows", "microsoft", "google", "chrome", "untitled",
+    "edge", "firefox", "mozilla", "brave", "opera", "vivaldi", "explorer", "tabs", "inbox", "posteingang",
 ];
+
+/// Endings of host names in titles and pages ("itch.io", "github.com"): nobody dictates a
+/// host in that spelling. File names keep their extension (`pipeline::is_file_extension`).
+const HOST_ENDINGS: &[&str] = &[
+    "com", "de", "org", "net", "io", "dev", "app", "ai", "co", "uk", "tv", "me", "info", "eu", "at", "ch", "fr",
+    "it", "nl", "es", "us", "gg", "so", "to", "xyz", "site", "online", "page", "cloud", "tech", "edu", "gov",
+];
+
+/// "itch.io", "mail.google.com", but not "main.rs" or "Node.js".
+fn looks_like_host(word: &str) -> bool {
+    let lower = word.to_lowercase();
+    match lower.rsplit_once('.') {
+        Some((name, end)) => !name.is_empty() && HOST_ENDINGS.contains(&end) && !crate::pipeline::is_file_extension(end),
+        None => false,
+    }
+}
 
 /// Split a path or a dotted run into its parts worth keeping ("C:\x\spechy-app\main.rs"
 /// gives "spechy-app" and "main.rs").
@@ -118,6 +249,11 @@ fn score(word: &str) -> u32 {
 /// Pick up to `max` rare-looking words from the title and the screen text: identifiers,
 /// file and folder names first, then names that appear twice or in the title.
 pub fn extract_terms(title: &str, texts: &[String], max: usize) -> Vec<String> {
+    extract_scored(title, texts, max).into_iter().map(|(t, _)| t).collect()
+}
+
+/// `extract_terms` with each term's `score`.
+fn extract_scored(title: &str, texts: &[String], max: usize) -> Vec<(String, u32)> {
     // word -> (score, count, first position, in title)
     let mut seen: HashMap<String, (u32, u32, usize, bool, String)> = HashMap::new();
     let mut order = 0usize;
@@ -131,8 +267,12 @@ pub fn extract_terms(title: &str, texts: &[String], max: usize) -> Vec<String> {
                     continue;
                 }
                 let lower = word.to_lowercase();
-                // Links, mail addresses, times, drive letters and hashes are no words.
-                if lower.starts_with("http") || lower.starts_with("www.") || word.contains(['@', ':', '#', '%']) {
+                // Links, mail addresses, host names, times, drive letters and hashes are no words.
+                if lower.starts_with("http")
+                    || lower.starts_with("www.")
+                    || word.contains(['@', ':', '#', '%'])
+                    || looks_like_host(word)
+                {
                     continue;
                 }
                 if n >= 10 && word.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -172,9 +312,23 @@ pub fn extract_terms(title: &str, texts: &[String], max: usize) -> Vec<String> {
             }
             taken_names += 1;
         }
-        out.push(word);
+        out.push((word, s));
     }
     out
+}
+
+/// The terms of a window, without its app's own name ("Zeron" in Zeron's title).
+fn window_terms(title: &str, texts: &[String], process: &str) -> Vec<(String, u32)> {
+    let app = process.trim_end_matches(".exe");
+    extract_scored(title, texts, MAX_TERMS).into_iter().filter(|(t, _)| !t.eq_ignore_ascii_case(app)).collect()
+}
+
+/// Private browser windows say so in their title, where they say anything.
+fn is_private_title(title: &str) -> bool {
+    let t = title.to_lowercase();
+    ["incognito", "inkognito", "inprivate", "private browsing", "privater modus", "privates fenster"]
+        .iter()
+        .any(|w| t.contains(w))
 }
 
 // ---------- Capture (Windows) ----------
@@ -186,11 +340,13 @@ pub fn capture(generation: u64, hwnd: isize, process_name: &str, title: &str) {
     if !crate::settings::current().use_screen_context || hwnd == 0 || is_spechy(hwnd) || crate::winutil::is_shell_surface(hwnd) {
         return;
     }
-    // The title alone is free and works for every app.
-    let from_title = extract_terms(title, &[], MAX_TERMS);
-    if !from_title.is_empty() {
-        store(generation, with_app_cache(process_name, from_title.clone()));
+    if is_private_title(title) {
+        store(generation, Vec::new());
+        return;
     }
+    // The title alone is free and works for every app; the recently seen terms join in
+    // `terms` even when the window shows nothing at all (Zeron).
+    store(generation, window_terms(title, &[], process_name));
     #[cfg(windows)]
     uia::request(uia::Job::Read { generation, hwnd, process: process_name.to_string(), title: title.to_string() });
 }
@@ -203,6 +359,85 @@ fn is_spechy(hwnd: isize) -> bool {
 #[cfg(not(windows))]
 fn is_spechy(_hwnd: isize) -> bool {
     true // screen context is Windows only for now; Linux stays as before
+}
+
+#[cfg(windows)]
+mod foreground {
+    //! The foreground hook: one thread with a message loop receives EVENT_SYSTEM_FOREGROUND
+    //! out of context and hands the window just left to the UIA thread. No polling; the
+    //! callback only swaps two atomics and sends on a channel.
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS,
+    };
+
+    /// A window counts as seen after this long in front (alt-tabbing past it does not).
+    pub(super) const MIN_FRONT_MS: u32 = 1000;
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static FRONT: AtomicIsize = AtomicIsize::new(0);
+    static FRONT_SINCE: AtomicU32 = AtomicU32::new(0);
+
+    pub fn start() {
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("spechy-foreground".into()).spawn(|| unsafe {
+            let hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(on_foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            if hook.is_invalid() {
+                log::warn!("screen context: the foreground hook could not be set");
+                return;
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+        if spawned.is_err() {
+            STARTED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Which window to read when `hwnd` comes to the front at `time`: the one that was in
+    /// front before, when it stayed there long enough.
+    pub(super) fn left_window(front: isize, since: u32, hwnd: isize, time: u32) -> Option<isize> {
+        (front != 0 && front != hwnd && time.wrapping_sub(since) >= MIN_FRONT_MS).then_some(front)
+    }
+
+    unsafe extern "system" fn on_foreground(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        _id_child: i32,
+        _thread: u32,
+        time: u32,
+    ) {
+        if id_object != 0 || hwnd.0.is_null() {
+            return; // OBJID_WINDOW only
+        }
+        let hwnd = hwnd.0 as isize;
+        let front = FRONT.swap(hwnd, Ordering::SeqCst);
+        let since = FRONT_SINCE.swap(time, Ordering::SeqCst);
+        if !super::enabled() {
+            return;
+        }
+        if let Some(left) = left_window(front, since, hwnd, time) {
+            super::uia::request(super::uia::Job::Seen { hwnd: left });
+        }
+    }
 }
 
 /// What the focused element of the paste target is.
@@ -391,6 +626,8 @@ pub mod uia {
 
     pub enum Job {
         Read { generation: u64, hwnd: isize, process: String, title: String },
+        /// The user switched away from this window: read it for the recently seen terms.
+        Seen { hwnd: isize },
         Field { hwnd: isize, reply: Sender<FieldState> },
         /// Watch the focused field after a paste for a corrected word.
         Watch { hwnd: isize, pasted: String },
@@ -644,6 +881,8 @@ pub mod uia {
             return;
         };
         let mut watch: Option<Watch> = None;
+        // When each window was last read after the user left it.
+        let mut last_seen: HashMap<isize, Instant> = HashMap::new();
         loop {
             // Idle: sleep until a job comes. Watching: also wake for the next read.
             let next = match &watch {
@@ -686,15 +925,25 @@ pub mod uia {
                     }
                     let started = Instant::now();
                     let texts = unsafe { read_window(&automation, hwnd, &process, BUDGET) };
-                    let fresh = extract_terms(&title, &texts.texts, MAX_TERMS);
-                    let terms = with_app_cache(&process, fresh);
+                    let fresh = window_terms(&title, &texts.texts, &process);
+                    remember(&fresh, Instant::now());
                     log::info!(
-                        "screen context: {} terms in {} ms ({} elements)",
-                        terms.len(),
+                        "screen context: {} terms in {} ms ({} elements), {} seen recently",
+                        fresh.len(),
                         started.elapsed().as_millis(),
-                        texts.elements
+                        texts.elements,
+                        recent_len()
                     );
-                    store(generation, terms);
+                    store(generation, fresh);
+                }
+                Job::Seen { hwnd } => {
+                    if queued.elapsed() > Duration::from_secs(2) || !enabled() || !seen_due(&mut last_seen, hwnd) {
+                        continue;
+                    }
+                    let started = Instant::now();
+                    let Some(found) = (unsafe { read_left_window(&automation, hwnd) }) else { continue };
+                    remember(&found, Instant::now());
+                    log::debug!("screen context: {} terms from a window left, {} ms", found.len(), started.elapsed().as_millis());
                 }
                 Job::Field { hwnd, reply } => {
                     let state = if queued.elapsed() > Duration::from_millis(500) {
@@ -802,7 +1051,11 @@ pub mod uia {
         let pid = pid_of(hwnd) as i32;
         // 1) The focused field.
         if let Ok(focused) = automation.GetFocusedElement() {
-            if focused.CurrentProcessId().ok() == Some(pid) {
+            // A focused web page (no input focused) is no field: its visible ranges made
+            // Chrome hang for a minute on a large, changing page and burn a core after.
+            let page = NO_WALK.contains(&process.as_str())
+                && focused.CurrentControlType().map(|c| c == UIA_DocumentControlTypeId).unwrap_or(true);
+            if focused.CurrentProcessId().ok() == Some(pid) && !page {
                 if let Some(t) = element_text(&focused) {
                     out.text_chars += t.chars().count();
                     out.texts.push(t);
@@ -813,13 +1066,20 @@ pub mod uia {
             return out;
         }
         // 2) Names of the visible elements, breadth first.
-        let Ok(cache) = automation.CreateCacheRequest() else { return out };
+        walk(automation, hwnd, started, budget, &mut out);
+        out
+    }
+
+    /// Names of the visible content elements of a window, breadth first, plus the text of a
+    /// terminal, until `budget` (counted from `started`) or MAX_ELEMENTS.
+    unsafe fn walk(automation: &IUIAutomation, hwnd: isize, started: Instant, budget: Duration, out: &mut WindowText) {
+        let Ok(cache) = automation.CreateCacheRequest() else { return };
         for p in [UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId, UIA_ClassNamePropertyId] {
             let _ = cache.AddProperty(p);
         }
-        let Ok(walker) = automation.ControlViewWalker() else { return out };
+        let Ok(walker) = automation.ControlViewWalker() else { return };
         let Ok(root) = automation.ElementFromHandleBuildCache(HWND(hwnd as *mut core::ffi::c_void), &cache) else {
-            return out;
+            return;
         };
         let mut queue = VecDeque::from([root]);
         let mut terminal_read = false;
@@ -862,6 +1122,59 @@ pub mod uia {
                     break;
                 }
             }
+        }
+    }
+
+    /// Apps that show nothing over UI Automation but their title (GPUI).
+    const NOTHING_INSIDE: &[&str] = &["zeron.exe"];
+    /// Time for reading a window the user just left.
+    pub const SEEN_BUDGET: Duration = Duration::from_millis(50);
+    /// A window is read again after the user left it at most this often.
+    const SEEN_EVERY: Duration = Duration::from_secs(5);
+
+    /// Due for a read: not read in the last SEEN_EVERY. Keeps the map small.
+    fn seen_due(last_seen: &mut HashMap<isize, Instant>, hwnd: isize) -> bool {
+        let now = Instant::now();
+        if last_seen.get(&hwnd).is_some_and(|t| now.duration_since(*t) < SEEN_EVERY) {
+            return false;
+        }
+        if last_seen.len() > 64 {
+            last_seen.retain(|_, t| now.duration_since(*t) < SEEN_EVERY);
+        }
+        last_seen.insert(hwnd, now);
+        true
+    }
+
+    /// The terms of a window the user just left: its title, plus the visible names of
+    /// native apps. None for Spechy, the desktop, private windows and gone windows.
+    unsafe fn read_left_window(automation: &IUIAutomation, hwnd: isize) -> Option<Vec<(String, u32)>> {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        if !IsWindow(HWND(hwnd as *mut core::ffi::c_void)).as_bool()
+            || is_spechy(hwnd)
+            || crate::winutil::is_shell_surface(hwnd)
+        {
+            return None;
+        }
+        let app = crate::winutil::app_for(hwnd);
+        if app.process_name.is_empty() || is_private_title(&app.title) {
+            return None;
+        }
+        let read = read_seen(automation, hwnd, &app.process_name, SEEN_BUDGET);
+        Some(window_terms(&app.title, &read.texts, &app.process_name))
+    }
+
+    /// Read a window the user just left: the visible names of native apps (and a terminal's
+    /// text). Browsers, other Chromium and Electron apps, VS Code and GPUI apps give
+    /// nothing here; their title is read for free. A UIA client reading a Chrome page turns
+    /// Chrome's accessibility tree on for the rest of its session, and on a changing page
+    /// that cost Chrome a sixth of a core, measured.
+    pub(crate) unsafe fn read_seen(automation: &IUIAutomation, hwnd: isize, process: &str, budget: Duration) -> WindowText {
+        let started = Instant::now();
+        let mut out = WindowText::default();
+        let process = process.to_lowercase();
+        let p = process.as_str();
+        if !TITLE_ONLY.contains(&p) && !NO_WALK.contains(&p) && !NOTHING_INSIDE.contains(&p) {
+            walk(automation, hwnd, started, budget, &mut out);
         }
         out
     }
@@ -1047,15 +1360,113 @@ mod tests {
         assert!(terms(u64::MAX).is_empty());
     }
 
+    fn seen(term: &str, look: u32, count: u32, last: Instant) -> Seen {
+        Seen { term: term.into(), look, count, last }
+    }
+
     #[test]
-    fn the_app_cache_brings_back_terms_seen_before() {
-        let process = "cache-test.exe";
-        let first = with_app_cache(process, vec!["alpha-one.rs".into(), "beta_two".into()]);
-        assert_eq!(first, ["alpha-one.rs", "beta_two"]);
-        let second = with_app_cache(process, vec!["gamma-three".into()]);
-        assert_eq!(second, ["gamma-three", "alpha-one.rs", "beta_two"]);
-        // Another app does not see them.
-        assert_eq!(with_app_cache("other-app.exe", vec![]), Vec::<String>::new());
+    fn recent_terms_merge_and_expire() {
+        let t0 = Instant::now();
+        let mut recent = Vec::new();
+        remember_in(&mut recent, &[("Kowalczyk".into(), 1), ("main.rs".into(), 3)], t0);
+        remember_in(&mut recent, &[("kowalczyk".into(), 1)], t0 + Duration::from_secs(60));
+        assert_eq!(recent.len(), 2, "the same term in other case is one entry");
+        let k = recent.iter().find(|s| s.term.eq_ignore_ascii_case("Kowalczyk")).unwrap();
+        assert_eq!(k.count, 2);
+        // Gone after RECENT_FOR: main.rs was last seen at t0, Kowalczyk a minute later.
+        let later = t0 + RECENT_FOR + Duration::from_secs(1);
+        assert!(recent_ranked(&recent, later).iter().all(|s| s.term != "main.rs"));
+        assert!(recent_ranked(&recent, later).iter().any(|s| s.term == "kowalczyk"));
+        remember_in(&mut recent, &[], later);
+        assert_eq!(recent.len(), 1, "remembering drops what expired");
+        assert!(recent_ranked(&recent, t0 + Duration::from_secs(60) + RECENT_FOR).is_empty());
+    }
+
+    #[test]
+    fn recent_terms_are_capped_and_the_oldest_go() {
+        let t0 = Instant::now();
+        let mut recent = Vec::new();
+        for i in 0..(RECENT_MAX + 20) {
+            remember_in(&mut recent, &[(format!("term-{i}"), 3)], t0 + Duration::from_millis(i as u64));
+        }
+        assert_eq!(recent.len(), RECENT_MAX);
+        assert!(!recent.iter().any(|s| s.term == "term-0"));
+        assert!(recent.iter().any(|s| s.term == format!("term-{}", RECENT_MAX + 19)));
+    }
+
+    #[test]
+    fn newer_and_more_frequent_terms_rank_first() {
+        let now = Instant::now() + Duration::from_secs(600);
+        let recent = vec![
+            seen("OldName", 1, 1, now - Duration::from_secs(240)),
+            seen("FreshName", 1, 1, now - Duration::from_secs(10)),
+            seen("OftenName", 1, 5, now - Duration::from_secs(240)),
+            seen("old_ident.rs", 3, 1, now - Duration::from_secs(240)),
+            seen("Expired", 3, 5, now - RECENT_FOR - Duration::from_secs(1)),
+        ];
+        let order: Vec<&str> = recent_ranked(&recent, now).iter().map(|s| s.term.as_str()).collect();
+        assert_eq!(order, ["FreshName", "OftenName", "old_ident.rs", "OldName"]);
+    }
+
+    #[test]
+    fn the_dictation_window_comes_first_but_leaves_room_for_recent_terms() {
+        let now = Instant::now() + Duration::from_secs(600);
+        let current: Vec<(String, u32)> = (0..40).map(|i| (format!("here-{i}"), 3)).collect();
+        let recent = vec![seen("Kowalczyk", 1, 1, now - Duration::from_secs(5)), seen("here-1", 3, 1, now)];
+        let ranked = rank(&current, &recent, now, MAX_TERMS);
+        assert_eq!(ranked.len(), MAX_TERMS);
+        assert_eq!(ranked[0], "here-0");
+        assert!(ranked.contains(&"Kowalczyk".to_string()), "a full window still leaves room: {ranked:?}");
+        assert_eq!(ranked.iter().filter(|t| t.as_str() == "here-1").count(), 1, "no duplicates");
+        // Few recent terms: the window fills the rest.
+        let ranked = rank(&current[..25], &recent, now, MAX_TERMS);
+        assert_eq!(ranked.len(), 26);
+        // Zeron shows nothing: the recently seen terms are all there is.
+        assert_eq!(rank(&[], &recent, now, MAX_TERMS), ["here-1", "Kowalczyk"]);
+    }
+
+    #[test]
+    fn short_clips_get_a_few_terms_newest_first() {
+        let now = Instant::now() + Duration::from_secs(600);
+        let current: Vec<(String, u32)> = vec![("a-1".into(), 3), ("b-2".into(), 3), ("c-3".into(), 3), ("d-4".into(), 3)];
+        let mut recent: Vec<Seen> = (0..10).map(|i| seen(&format!("Name{i}"), 1, 1, now - Duration::from_secs(100 - i))).collect();
+        recent.push(seen("Gone", 1, 1, now - RECENT_FOR));
+        let short = pick_short(&current, &recent, now);
+        assert_eq!(short.len(), SHORT_TERMS);
+        assert_eq!(&short[..3], ["a-1", "b-2", "c-3"]);
+        assert_eq!(short[3], "Name9", "the newest seen term comes right after the window's best");
+        assert!(!short.contains(&"Gone".to_string()));
+        assert_eq!(pick_short(&[], &[], now), Vec::<String>::new());
+    }
+
+    #[test]
+    fn hosts_app_names_and_private_windows_are_ballast() {
+        let terms = extract_terms("SakPix - itch.io - Google Chrome", &["see github.com and mail.google.com, main.rs, Node.js, docs.rs".into()], 30);
+        assert!(terms.contains(&"SakPix".to_string()), "{terms:?}");
+        for host in ["itch.io", "github.com", "mail.google.com"] {
+            assert!(!terms.iter().any(|t| t == host), "{host} in {terms:?}");
+        }
+        for file in ["main.rs", "Node.js", "docs.rs"] {
+            assert!(terms.iter().any(|t| t == file), "{file} missing in {terms:?}");
+        }
+        assert!(!terms.iter().any(|t| t == "Google" || t == "Chrome"));
+        let zeron: Vec<String> = window_terms("Zeron", &[], "zeron.exe").into_iter().map(|(t, _)| t).collect();
+        assert!(zeron.is_empty(), "{zeron:?}");
+        assert!(is_private_title("New Incognito tab - Google Chrome"));
+        assert!(is_private_title("Neuer Tab und 2 weitere Seiten - [InPrivate] - Microsoft Edge"));
+        assert!(!is_private_title("SakPix - itch.io - Google Chrome"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_window_counts_as_seen_after_a_second_in_front() {
+        use super::foreground::{left_window, MIN_FRONT_MS};
+        assert_eq!(left_window(11, 1000, 22, 1000 + MIN_FRONT_MS), Some(11));
+        assert_eq!(left_window(11, 1000, 22, 1000 + MIN_FRONT_MS - 1), None, "alt-tabbed past it");
+        assert_eq!(left_window(0, 1000, 22, 9000), None, "nothing was in front");
+        assert_eq!(left_window(22, 1000, 22, 9000), None, "the same window again");
+        // The tick count wraps after 49 days.
+        assert_eq!(left_window(11, u32::MAX - 100, 22, 2000), Some(11));
     }
 
     /// Reads the open windows of a few apps the way a dictation start would (read only, no
@@ -1139,6 +1550,82 @@ mod tests {
             }
         }
         println!("RAM private: {before:.1} MB before, {after_create:.1} MB with UIA, {:.1} MB after the reads", private_mb());
+    }
+
+    /// Reads every open window once the way a foreground switch away from it would
+    /// (`uia::read_seen`, read only, no clicks, no focus change) and prints per app the ms,
+    /// characters and number of terms (never the terms), then reads the browser page a few
+    /// more times. Prints the wall clock so a Chrome CPU sampler can be lined up.
+    /// `cargo test --lib seen_window_measure -- --ignored --nocapture --test-threads=1`
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Reads the open windows on this desktop over UI Automation"]
+    fn seen_window_measure() {
+        use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM};
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetThreadTimes};
+        use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+        fn private_mb() -> f64 {
+            unsafe {
+                let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
+                let _ = GetProcessMemoryInfo(
+                    GetCurrentProcess(),
+                    &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+                    std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                );
+                c.PrivateUsage as f64 / 1_048_576.0
+            }
+        }
+        fn cpu_ms() -> f64 {
+            let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            unsafe {
+                let _ = GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u);
+            }
+            let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+            t(k) + t(u)
+        }
+        fn clock() -> String {
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+            format!("{secs}")
+        }
+        unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> BOOL {
+            let list = &mut *(list.0 as *mut Vec<isize>);
+            if IsWindowVisible(hwnd).as_bool() {
+                list.push(hwnd.0 as isize);
+            }
+            BOOL(1)
+        }
+        let mut windows_list: Vec<isize> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(collect), LPARAM(&mut windows_list as *mut _ as isize));
+        }
+        let ram0 = private_mb();
+        let automation = unsafe { uia::create() }.expect("UIA");
+        let ram1 = private_mb();
+        let mut done: Vec<String> = Vec::new();
+        for hwnd in windows_list {
+            let app = crate::winutil::app_for(hwnd);
+            if app.title.is_empty() || done.contains(&app.process_name) || crate::winutil::is_own_process_window(hwnd) {
+                continue;
+            }
+            done.push(app.process_name.clone());
+            let cpu = cpu_ms();
+            let t = std::time::Instant::now();
+            let read = unsafe { uia::read_seen(&automation, hwnd, &app.process_name, uia::SEEN_BUDGET) };
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            let terms = extract_terms(&app.title, &read.texts, RECENT_MAX);
+            println!(
+                "[{}] {:<26} {ms:>6.1} ms, cpu {:>5.1} ms, {:>3} elements, {:>5} chars, {:>3} terms",
+                clock(),
+                app.process_name,
+                cpu_ms() - cpu,
+                read.elements,
+                read.text_chars,
+                terms.len()
+            );
+        }
+        let ram2 = private_mb();
+        println!("RAM private: {ram0:.1} MB before, {ram1:.1} with UIA, {ram2:.1} after the reads, {:.1} at the end", private_mb());
     }
 
     /// Real Win32 controls (hidden, never focused, nothing on screen) through UI Automation:

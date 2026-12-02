@@ -143,6 +143,7 @@ pub fn run() {
         ])
         .setup(move |app| {
             pipeline::init(app.handle().clone());
+            screen_context::set_enabled(settings.use_screen_context);
             leaderboard::init();
             if let Err(e) = tray::init(app.handle()) {
                 log::error!("{e}");

@@ -34,7 +34,7 @@ export default function DataPrivacy() {
         </Row>
         <Row
           label="Use screen context"
-          sub="When you start dictating, Spechy reads names and file names from the window you dictate into (title, the text field, visible labels) so they come out spelled right. Those words go to your transcription and cleanup provider with the dictation. Nothing is saved, password fields are skipped. Windows only."
+          sub="Spechy reads names and file names from the window you dictate into (title, the text field, visible labels) and briefly from windows you looked at in the last few minutes (browsers by their title only), so they come out spelled right. Those words go to your transcription and cleanup provider with the dictation. They stay in memory for five minutes and are never saved; password fields and private browser windows are skipped. Windows only."
         >
           <Toggle on={settings.useScreenContext} onChange={(v) => void update({ useScreenContext: v })} />
         </Row>

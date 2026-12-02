@@ -307,20 +307,7 @@ pub fn build_system_prompt(ctx: &PolishContext) -> String {
             words.join(", ")
         ));
     }
-    let screen: Vec<&str> = ctx
-        .screen_terms
-        .iter()
-        .map(|t| t.trim())
-        .filter(|t| t.chars().any(char::is_alphabetic))
-        .take(crate::screen_context::MAX_TERMS)
-        .collect();
-    if !screen.is_empty() {
-        p.push_str(&format!(
-            "- Names and terms visible on the user's screen. When the speaker says one of them, spell it exactly like this; never add them otherwise: {}
-",
-            screen.join(", ")
-        ));
-    }
+    p.push_str(&screen_terms_line(ctx));
     let triggers: Vec<String> = ctx
         .snippets
         .iter()
@@ -335,6 +322,22 @@ pub fn build_system_prompt(ctx: &PolishContext) -> String {
         ));
     }
     p
+}
+
+/// The prompt line with the screen terms (`screen_context.rs`), empty without any.
+fn screen_terms_line(ctx: &PolishContext) -> String {
+    let screen: Vec<&str> = ctx
+        .screen_terms
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| t.chars().any(char::is_alphabetic))
+        .take(crate::screen_context::MAX_TERMS)
+        .collect();
+    if screen.is_empty() {
+        return String::new();
+    }
+    format!("- Names and terms on the user's screen or in windows they just looked at. When the speaker says one of them, spell it exactly like this; never add them otherwise: {}
+", screen.join(", "))
 }
 
 /// The system prompt for prompt mode: the dictation becomes a structured
@@ -377,6 +380,7 @@ pub fn build_prompt_system_prompt(ctx: &PolishContext) -> String {
             words.join(", ")
         ));
     }
+    p.push_str(&screen_terms_line(ctx));
     p
 }
 
@@ -568,7 +572,9 @@ pub fn polish(ctx: PolishContext) -> Result<PolishResult, String> {
     }
     // The plain cleanup may fix a word here and there, never rebuild sentences.
     if minimal {
-        if let Some((changed, words)) = rewrite_too_large(&after_dict, &polished) {
+        // Terms the model may join spoken pieces into ("sag pix" -> "SakPix").
+        let terms: Vec<&str> = ctx.screen_terms.iter().map(String::as_str).chain(ctx.dictionary.iter().map(|d| d.word.as_str())).collect();
+        if let Some((changed, words)) = rewrite_too_large(&after_dict, &polished, &terms) {
             log::warn!("cleanup changed {changed} of {words} words, keeping the transcript");
             polished = after_dict.clone();
         }
@@ -653,13 +659,67 @@ fn word_edit_distance(a: &[String], b: &[String]) -> usize {
 
 /// `Some((changed, words))` when the cleanup changed more words than a cleanup
 /// may: one on a dictation of up to five words, otherwise a fifth of them. A
-/// rewrite, an answer or a translation lands far above that.
-fn rewrite_too_large(before: &str, after: &str) -> Option<(usize, usize)> {
+/// rewrite, an answer or a translation lands far above that. Several spoken words
+/// that became exactly one of `terms` count as one change (`merge_into_terms`).
+fn rewrite_too_large(before: &str, after: &str, terms: &[&str]) -> Option<(usize, usize)> {
     let a = comparable_words(before);
     let b = comparable_words(after);
     let allowed = if a.len() <= 5 { 1 } else { (a.len() as f32 * 0.2).ceil() as usize };
-    let changed = word_edit_distance(&a, &b);
+    let (merged, merges) = merge_into_terms(&a, &b, terms);
+    let changed = word_edit_distance(&merged, &b) + merges;
     (changed > allowed).then_some((changed, a.len()))
+}
+
+/// Levenshtein distance of two short strings.
+fn char_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// Where the cleanup joined two to four spoken words into one known term ("sag pix" ->
+/// "SakPix", "spe chi" -> "Spechy"), put the term in place of those words before
+/// counting, and return how many such joins there were (each counts as one change).
+/// Narrow on purpose: the term has to be in the cleaned text and not in the spoken one,
+/// the words have to sit next to each other and spell nearly the term (same first letter,
+/// at most a third of the letters off).
+fn merge_into_terms(before: &[String], after: &[String], terms: &[&str]) -> (Vec<String>, usize) {
+    let contains = |hay: &[String], needle: &[String]| hay.windows(needle.len()).any(|w| w == needle);
+    let mut merged = before.to_vec();
+    let mut merges = 0;
+    for term in terms {
+        let parts = comparable_words(term);
+        let joined: String = parts.concat();
+        if parts.is_empty() || joined.chars().count() < 4 || !contains(after, &parts) || contains(&merged, &parts) {
+            continue;
+        }
+        let mut found = None;
+        'search: for len in (parts.len() + 1).max(2)..=4 {
+            for start in 0..merged.len().saturating_sub(len - 1) {
+                let spoken: String = merged[start..start + len].concat();
+                let longest = spoken.chars().count().max(joined.chars().count());
+                if spoken.chars().next() == joined.chars().next() && char_distance(&spoken, &joined) * 3 <= longest {
+                    found = Some((start, len));
+                    break 'search;
+                }
+            }
+        }
+        if let Some((start, len)) = found {
+            merged.splice(start..start + len, parts.iter().cloned());
+            merges += 1;
+        }
+    }
+    (merged, merges)
 }
 
 /// Run a named transform prompt over a text.
@@ -1031,21 +1091,52 @@ mod tests {
     #[test]
     fn rewrite_check_counts_words_not_punctuation() {
         // Punctuation, case, fillers and spoken punctuation are free.
-        assert_eq!(rewrite_too_large("äh ich glaube ähm das passt", "Ich glaube, das passt."), None);
-        assert_eq!(rewrite_too_large("ja mach das punkt neue zeile danke", "Ja, mach das.\nDanke"), None);
+        assert_eq!(rewrite_too_large("äh ich glaube ähm das passt", "Ich glaube, das passt.", &[]), None);
+        assert_eq!(rewrite_too_large("ja mach das punkt neue zeile danke", "Ja, mach das.\nDanke", &[]), None);
         // One misheard word in a short dictation is fine, two are not.
-        assert_eq!(rewrite_too_large("öffne spechi bitte", "Öffne Spechy bitte."), None);
-        assert!(rewrite_too_large("öffne spechi bitte", "Starte Spechy jetzt.").is_some());
+        assert_eq!(rewrite_too_large("öffne spechi bitte", "Öffne Spechy bitte.", &[]), None);
+        assert!(rewrite_too_large("öffne spechi bitte", "Starte Spechy jetzt.", &[]).is_some());
         // An answer instead of a cleanup.
-        assert!(rewrite_too_large("was ist die hauptstadt von frankreich", "Die Hauptstadt von Frankreich ist Paris.").is_some());
+        assert!(rewrite_too_large("was ist die hauptstadt von frankreich", "Die Hauptstadt von Frankreich ist Paris.", &[]).is_some());
         // A translation.
-        assert!(rewrite_too_large("check the build again please", "Prüf bitte nochmal den Build.").is_some());
+        assert!(rewrite_too_large("check the build again please", "Prüf bitte nochmal den Build.", &[]).is_some());
         // Longer text: a fifth of the words may change.
         let long = "das ist ein ziemlich langer satz mit genau zwanzig woertern damit wir sehen ob die grenze bei vier geaenderten woertern liegt";
         let four = long.replacen("ziemlich", "sehr", 1).replacen("genau", "fast", 1).replacen("sehen", "pruefen", 1).replacen("grenze", "schwelle", 1);
-        assert_eq!(rewrite_too_large(long, &four), None);
+        assert_eq!(rewrite_too_large(long, &four, &[]), None);
         let six = four.replacen("satz", "text", 1).replacen("liegt", "steht", 1);
-        assert!(rewrite_too_large(long, &six).is_some());
+        assert!(rewrite_too_large(long, &six, &[]).is_some());
+    }
+
+    #[test]
+    fn words_joined_into_one_known_term_count_as_one_change() {
+        let terms = ["SakPix", "Spechy", "screen_context.rs"];
+        // Two spoken words became one term: one change, fine on a short dictation.
+        assert_eq!(rewrite_too_large("öffne sag pix", "Öffne SakPix.", &terms), None);
+        assert_eq!(rewrite_too_large("starte spe chi neu", "Starte Spechy neu.", &terms), None);
+        assert_eq!(rewrite_too_large("öffne bitte das projekt sagt pix in zeron", "Öffne bitte das Projekt SakPix in Zeron.", &terms), None);
+        // Without the term it stays two changes.
+        assert!(rewrite_too_large("öffne sag pix", "Öffne SakPix.", &[]).is_some());
+        // Words that do not spell the term, or a term the cleanup did not write.
+        assert!(rewrite_too_large("das ist gut", "SakPix", &terms).is_some());
+        assert!(rewrite_too_large("öffne sag pix", "Öffne Sackpicks.", &terms).is_some());
+        // A join plus another change in a short dictation is still too much.
+        assert!(rewrite_too_large("öffne sag pix jetzt", "Starte SakPix jetzt.", &terms).is_some());
+        // Already spoken as the term: nothing to join, a rewrite stays a rewrite.
+        assert!(rewrite_too_large("sakpix ist gut", "SakPix ist schlecht, sagt er.", &terms).is_some());
+    }
+
+    #[test]
+    fn prompt_forge_gets_the_screen_terms_too() {
+        let settings = offline_settings();
+        let app = ForegroundApp::default();
+        let terms = vec!["Kowalczyk".to_string()];
+        let mut ctx = ctx_for("hallo", &settings, &[], &[], &app);
+        ctx.prompt_mode = true;
+        assert!(!build_prompt_system_prompt(&ctx).contains("Kowalczyk"));
+        ctx.screen_terms = &terms;
+        assert!(build_prompt_system_prompt(&ctx).contains("never add them otherwise: Kowalczyk
+"));
     }
 
     #[test]
@@ -1053,15 +1144,15 @@ mod tests {
         let settings = offline_settings();
         let app = ForegroundApp::default();
         let without = build_system_prompt(&ctx_for("hallo", &settings, &[], &[], &app));
-        assert!(!without.contains("visible on the user's screen"));
+        assert!(!without.contains("on the user's screen"));
         let terms = vec!["qwen3-coder".to_string(), "wispr-flow-2026-11.md".to_string(), "...".to_string()];
         let mut ctx = ctx_for("hallo", &settings, &[], &[], &app);
         ctx.screen_terms = &terms;
         let with = build_system_prompt(&ctx);
-        assert!(with.contains("visible on the user's screen. When the speaker says one of them, spell it exactly like this; never add them otherwise: qwen3-coder, wispr-flow-2026-11.md
+        assert!(with.contains("on the user's screen or in windows they just looked at. When the speaker says one of them, spell it exactly like this; never add them otherwise: qwen3-coder, wispr-flow-2026-11.md
 "), "{with}");
         // Everything else stays the same.
-        assert_eq!(with.replace("- Names and terms visible on the user's screen. When the speaker says one of them, spell it exactly like this; never add them otherwise: qwen3-coder, wispr-flow-2026-11.md
+        assert_eq!(with.replace("- Names and terms on the user's screen or in windows they just looked at. When the speaker says one of them, spell it exactly like this; never add them otherwise: qwen3-coder, wispr-flow-2026-11.md
 ", ""), without);
     }
 
