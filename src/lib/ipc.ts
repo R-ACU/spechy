@@ -236,7 +236,11 @@ export interface EconomyState {
   /** Coins earned this ISO week, Monday 00:00 UTC until now (not refunds), the leaderboard's week. */
   weekEarned: number;
   earnRates: EarnRates;
+  /** Last rank the player saw celebrated (stored in the database, shared by every build); null until first marked. */
+  rankSeen: RankPos | null;
 }
+/** A place on the ladder without RP. */
+export interface RankPos { tier: number; division: number | null }
 export interface Promotion {
   kind: "division" | "tier";
   tier: number; tierName: string; division: number | null;
@@ -355,6 +359,7 @@ export const api = {
   closeWindow: () => invoke<void>("window_close"), // destroys the webview, app stays in tray
   // games economy (use src/lib/economy.ts in views: it keeps the shared state and the browser mock)
   economyState: () => invoke<EconomyState>("economy_state"),
+  economyMarkRankSeen: (tier: number, division: number | null) => invoke<void>("economy_mark_rank_seen", { tier, division }),
   economyAwardGame: (game: GameId, score: number, newBest: boolean, quit: boolean) =>
     invoke<GameAward>("economy_award_game", { game, score, newBest, quit }),
   economyBuy: (itemId: string) => invoke<EconomyState>("economy_buy", { itemId }),

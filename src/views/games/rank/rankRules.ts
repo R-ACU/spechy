@@ -1,8 +1,7 @@
 // Rank rules the page needs for display: rewards per tier (mirrors the promotion rewards in
-// src-tauri/src/economy.rs, which stays the single source of truth), the ladder order, and the
-// "last rank the player saw" that lets a promotion from a dictation reward play its animation
-// later (on the next visit to Games).
-import type { BoxId, EarnRates, Promotion, RankState } from "../../../lib/ipc";
+// src-tauri/src/economy.rs, which stays the single source of truth) and the ladder order. The
+// "last rank the player saw" lives in the database, see rankWatch.ts.
+import type { BoxId, EarnRates, Promotion, RankPos, RankState } from "../../../lib/ipc";
 import { CHAMPION_TIER, RANK_TIER_NAMES } from "./rankArt";
 
 export const RP_PER_DIVISION = 100;
@@ -25,7 +24,7 @@ export const tierReward = (tier: number, rates: EarnRates): TierReward => ({ coi
 
 export const BOX_NAMES: Record<BoxId, string> = { basic: "Basic box", premium: "Premium box", mythic: "Mythic box" };
 
-export interface RankPos { tier: number; division: number | null }
+export type { RankPos };
 
 /** Position on the ladder: Bronze I = 0, Bronze II = 1, ..., Champion = 18. */
 export const rankStep = (r: RankPos) => Math.min(CHAMPION_TIER, r.tier) * 3 + (r.tier >= CHAMPION_TIER ? 0 : r.division ?? 0);
@@ -49,20 +48,8 @@ export function promotionsBetween(from: RankPos, to: RankPos, rates: EarnRates):
   return out;
 }
 
-// ---------------------------------------------------------------- last seen rank
-
-const SEEN_KEY = "spechy.rank.seen";
-
-export function readSeenRank(): RankPos | null {
-  try {
-    const v = JSON.parse(localStorage.getItem(SEEN_KEY) ?? "null");
-    if (v && typeof v.tier === "number") return { tier: v.tier, division: typeof v.division === "number" ? v.division : null };
-  } catch { /* nothing stored */ }
-  return null;
-}
-
-export function writeSeenRank(r: RankPos) {
-  try { localStorage.setItem(SEEN_KEY, JSON.stringify({ tier: r.tier, division: r.division })); } catch { /* storage blocked */ }
-}
+// The seen rank used to sit in localStorage under this key, once per origin (dev build and
+// installed app apart); it is in the database now. Drop the stale copy.
+try { localStorage.removeItem("spechy.rank.seen"); } catch { /* storage blocked */ }
 
 export const posOf = (r: RankState): RankPos => ({ tier: r.tier, division: r.division });

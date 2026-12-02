@@ -3,7 +3,7 @@
 // without Tauri, dev only) the calls fall back to `economyMock.ts`, which plays the same
 // rules in localStorage. The rules themselves live in src-tauri/src/economy.rs.
 import { useSyncExternalStore } from "react";
-import { api, economyDevApi, events, type BoxId, type EconomyState, type EquipSlot, type GameId } from "./ipc";
+import { api, economyDevApi, events, type BoxId, type EconomyState, type EquipSlot, type GameId, type RankPos } from "./ipc";
 
 export interface EconomySnapshot {
   state: EconomyState | null;
@@ -95,6 +95,11 @@ export async function loadEconomy(): Promise<EconomyState> {
  *  holds the chip, flies the coins and then publishes `award.state` itself. */
 export function awardGame(game: GameId, score: number, newBest: boolean, quit: boolean) {
   return call(() => api.economyAwardGame(game, score, newBest, quit), (m) => m.awardGame(game, score, newBest, quit));
+}
+
+/** Store the last rank the player saw (database, shared by every build; see rankWatch.ts). Fire and forget. */
+export function persistRankSeen(r: RankPos): void {
+  void call(() => api.economyMarkRankSeen(r.tier, r.division), (m) => m.markRankSeen(r.tier, r.division)).catch(() => { /* next check marks again */ });
 }
 
 export async function buyItem(itemId: string) {

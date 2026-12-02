@@ -390,6 +390,19 @@ pub struct EconomyState {
     pub week_earned: i64,
     /// Effective earning values (with `EARN_BOOST_PERCENT`).
     pub earn_rates: EarnRates,
+    /// The last rank the player saw celebrated (`econ_meta` `rank_seen`); None until the page
+    /// first marked one. Kept here, not in the page's localStorage, so the dev build, the
+    /// installed app and a reinstall all agree and a promotion plays its overlay only once.
+    pub rank_seen: Option<RankPos>,
+}
+
+/// A place on the ladder without RP.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RankPos {
+    pub tier: i64,
+    /// None at Champion.
+    pub division: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -656,6 +669,35 @@ fn rank_state(c: &Connection) -> Result<RankState, String> {
     })
 }
 
+/// Position on the ladder: Bronze I = 0, Bronze II = 1, ..., Champion = 18 (same as `rankStep` on the page).
+fn rank_step(tier: i64, division: i64) -> i64 {
+    let tier = tier.clamp(0, CHAMPION);
+    tier * DIVISIONS + if tier >= CHAMPION { 0 } else { division.clamp(0, DIVISIONS - 1) }
+}
+
+fn rank_pos(step: i64) -> RankPos {
+    let tier = (step / DIVISIONS).clamp(0, CHAMPION);
+    RankPos { tier, division: if tier >= CHAMPION { None } else { Some(step % DIVISIONS) } }
+}
+
+fn rank_seen(c: &Connection) -> Result<Option<RankPos>, String> {
+    Ok(meta(c, "rank_seen")?.and_then(|v| v.parse().ok()).map(rank_pos))
+}
+
+/// The page has shown the promotions up to this rank (or starts counting here). Never above the
+/// current rank. Only moves up, so a page with an older view can not bring a promotion back;
+/// it moves down only when the stored value is above the current rank (after a reset).
+pub fn mark_rank_seen_with(c: &Connection, tier: i64, division: Option<i64>) -> Result<(), String> {
+    let (cur_tier, cur_div, _, _) = rank_row(c)?;
+    let cur = rank_step(cur_tier, cur_div);
+    let step = rank_step(tier, division.unwrap_or(0)).min(cur);
+    let stored: Option<i64> = meta(c, "rank_seen")?.and_then(|v| v.parse().ok());
+    if stored.map_or(true, |s| step > s || s > cur) {
+        set_meta(c, "rank_seen", &step.to_string())?;
+    }
+    Ok(())
+}
+
 /// Add RP, cross as many divisions as they reach and pay every promotion.
 fn add_rp(c: &Connection, amount: i64) -> Result<Vec<Promotion>, String> {
     if amount <= 0 {
@@ -798,6 +840,7 @@ pub fn state_with(c: &Connection, day: &str) -> Result<EconomyState, String> {
         words_toward_next: meta_i64(c, "words_carry")?,
         week_earned: week_earned(c)?,
         earn_rates: earn_rates(streak),
+        rank_seen: rank_seen(c)?,
     })
 }
 
@@ -1113,6 +1156,13 @@ pub fn on_dictation_saved(words: i64) {
 #[tauri::command]
 pub fn economy_state() -> Result<EconomyState, String> {
     tx(state_with)
+}
+
+/// The rank-up overlay showed (or skipped) everything up to this rank. Shared by every build
+/// that opens this database, see `EconomyState::rank_seen`.
+#[tauri::command]
+pub fn economy_mark_rank_seen(tier: i64, division: Option<i64>) -> Result<(), String> {
+    tx(|c, _| mark_rank_seen_with(c, tier, division))
 }
 
 /// `game`: "tower" | "snake" | "comet". `quit`: the player left mid round.
@@ -1564,6 +1614,58 @@ mod tests {
         assert_eq!((s.balance, s.rank.tier, s.rank.rp), (0, 0, 0));
         assert!(s.boxes.iter().all(|b| b.keys == 0));
         assert!(dev::grant_keys(&c, D, "golden", 1).is_err());
+    }
+
+    fn rank_rows(c: &Connection) -> i64 {
+        c.query_row("SELECT COUNT(*) FROM econ_ledger WHERE reason IN ('division', 'promotion')", [], |r| r.get(0)).unwrap()
+    }
+
+    /// The "seen" rank lives in the database: every build and a reinstall read the same value,
+    /// a page with an older view can not bring a promotion back, and marking pays nothing.
+    #[test]
+    fn rank_seen_is_shared_and_only_moves_up() {
+        let c = db();
+        assert_eq!(state_with(&c, D).unwrap().rank_seen, None, "fresh: nothing seen yet");
+        mark_rank_seen_with(&c, 0, Some(0)).unwrap();
+        assert_eq!(state_with(&c, D).unwrap().rank_seen, Some(RankPos { tier: 0, division: Some(0) }));
+
+        // Bronze III to Silver I: three promotions, paid once each.
+        add_rp(&c, 300).unwrap();
+        assert_eq!(rank_rows(&c), 3);
+        let balance = state_with(&c, D).unwrap().balance;
+        // Not marked yet: the promotions are still due once.
+        assert_eq!(state_with(&c, D).unwrap().rank_seen, Some(RankPos { tier: 0, division: Some(0) }));
+
+        // One build shows them and marks Silver I.
+        mark_rank_seen_with(&c, 1, Some(0)).unwrap();
+        // Another build (its own localStorage still said Bronze III) marks its older view: ignored.
+        mark_rank_seen_with(&c, 0, Some(2)).unwrap();
+        let s = state_with(&c, D).unwrap();
+        assert_eq!(s.rank_seen, Some(RankPos { tier: 1, division: Some(0) }));
+        assert_eq!(s.balance, balance, "marking never moves coins");
+        assert_eq!(rank_rows(&c), 3, "marking never books a promotion");
+
+        // Never above the current rank.
+        mark_rank_seen_with(&c, 5, Some(2)).unwrap();
+        assert_eq!(state_with(&c, D).unwrap().rank_seen, Some(RankPos { tier: 1, division: Some(0) }));
+    }
+
+    #[test]
+    fn rank_seen_follows_a_reset_down_and_knows_champion() {
+        let c = db();
+        add_rp(&c, 200).unwrap();
+        mark_rank_seen_with(&c, 0, Some(2)).unwrap();
+        // A stored value above the current rank (data from before a reset) moves down.
+        set_meta(&c, "rank_seen", "10").unwrap();
+        mark_rank_seen_with(&c, 0, Some(2)).unwrap();
+        assert_eq!(state_with(&c, D).unwrap().rank_seen, Some(RankPos { tier: 0, division: Some(2) }));
+        // The developer reset forgets it with the rest of the economy.
+        assert_eq!(dev::reset(&c, D).unwrap().rank_seen, None);
+
+        add_rp(&c, RP_PER_DIVISION * 18).unwrap();
+        assert_eq!(state_with(&c, D).unwrap().rank.tier, CHAMPION);
+        mark_rank_seen_with(&c, CHAMPION, None).unwrap();
+        assert_eq!(state_with(&c, D).unwrap().rank_seen, Some(RankPos { tier: CHAMPION, division: None }));
     }
 
     #[test]

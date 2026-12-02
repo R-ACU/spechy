@@ -118,6 +118,7 @@ pub fn run() {
             commands::window_toggle_maximize,
             commands::window_close,
             economy::economy_state,
+            economy::economy_mark_rank_seen,
             economy::economy_award_game,
             economy::economy_buy,
             economy::economy_open_box,

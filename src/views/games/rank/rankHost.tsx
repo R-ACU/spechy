@@ -1,7 +1,8 @@
 // Shows the rank-up overlay from anywhere (results card, Settings > Developer) in its own small
 // React root on <body>, and watches the shared economy state for promotions nobody showed yet
 // (dictation rewards arrive via spechy://economy-changed). Those play while the Games page is
-// open, or on the next visit; the last rank the player saw is kept in localStorage.
+// open, or on the next visit; the last rank the player saw is kept in the database (rankWatch.ts),
+// so the dev build and the installed app never replay each other's promotions.
 //
 // Coins: the backend has already added promotion coins to the balance. They are reserved off the
 // coin chip (reserveCoins) from the moment they are known, so the chip never shows them early, and
@@ -10,10 +11,11 @@
 import { createRoot, type Root } from "react-dom/client";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { EconomyState, Promotion, RankState } from "../../../lib/ipc";
-import { economySnapshot, holdBalance, reserveCoins, subscribeEconomy } from "../../../lib/economy";
+import { economySnapshot, holdBalance, persistRankSeen, reserveCoins, subscribeEconomy } from "../../../lib/economy";
 import { chipCoin, flyCoins } from "../economy/flyCoins";
 import RankUpOverlay, { type RankUpCollect, type RankUpRequest } from "./RankUpOverlay";
-import { posOf, promotionsBetween, rankStep, readSeenRank, writeSeenRank, type RankPos } from "./rankRules";
+import type { RankPos } from "./rankRules";
+import { createRankWatch } from "./rankWatch";
 import { setRankSfxEnabled } from "./rankSfx";
 
 // ---------------------------------------------------------------- queue
@@ -35,9 +37,11 @@ export function holdRankWatch(): () => void {
   return () => { if (!done) { done = true; holds -= 1; } };
 }
 
+const watch = createRankWatch(persistRankSeen);
+
 /** The player has seen this rank (its promotions are shown by the caller). */
 export function markRankSeen(r: RankState | RankPos) {
-  writeSeenRank({ tier: r.tier, division: r.division });
+  watch.markSeen(r);
 }
 
 /** Rank right before a promotion. */
@@ -102,16 +106,8 @@ function check(eco: EconomyState | null | undefined) {
   if (!eco || !state || eco === lastChecked) return;
   lastChecked = eco;
   if (holds > 0) return;
-  const cur = posOf(state);
-  const seen = readSeenRank();
-  if (!seen || rankStep(cur) < rankStep(seen)) {
-    // First run, or a reset: nothing to celebrate.
-    writeSeenRank(cur);
-    return;
-  }
-  if (rankStep(cur) === rankStep(seen)) return;
-  writeSeenRank(cur);
-  showRankUp(promotionsBetween(seen, cur, eco.earnRates), { from: seen, holdCoins: true, hubOnly: true });
+  const due = watch.check(eco);
+  if (due) showRankUp(due.promotions, { from: due.from, holdCoins: true, hubOnly: true });
 }
 
 /** May this overlay open now? Collect needs a visible chip to fly into. */

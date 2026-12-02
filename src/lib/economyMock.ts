@@ -48,6 +48,8 @@ interface Db {
   earned?: [number, number][];
   /** ISO weeks whose Monday payout was paid. */
   payouts?: string[];
+  /** Last rank the player saw (ladder step), like econ_meta rank_seen. */
+  rankSeen?: number;
 }
 
 /** Monday 00:00 UTC of the current ISO week (same as week_start_ms in economy.rs). */
@@ -84,7 +86,19 @@ function view(db: Db): EconomyState {
     streak: 4, wordsTowardNext: 480,
     weekEarned: (db.earned ?? []).filter(([t]) => t >= weekStart()).reduce((n, [, c]) => n + c, 0),
     earnRates: EARN_RATES,
+    rankSeen: db.rankSeen == null ? null : stepPos(db.rankSeen),
   };
+}
+
+const step = (tier: number, division: number | null) => Math.min(6, tier) * 3 + (tier >= 6 ? 0 : division ?? 0);
+const stepPos = (s: number) => { const tier = Math.min(6, Math.floor(s / 3)); return { tier, division: tier >= 6 ? null : s % 3 }; };
+
+/** Same rule as mark_rank_seen_with: never above the current rank, only up (down only after a reset). */
+export function markRankSeen(tier: number, division: number | null): void {
+  const db = load();
+  const cur = step(db.tier, db.division);
+  const s = Math.min(step(tier, division), cur);
+  if (db.rankSeen == null || s > db.rankSeen || db.rankSeen > cur) { db.rankSeen = s; save(db); }
 }
 
 function addRp(db: Db, amount: number): Promotion[] {
