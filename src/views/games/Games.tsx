@@ -4,6 +4,7 @@
 // revealed once when the hub first lists it: veiled card, fanfare, cover dissolving in, a small
 // pop and pixel confetti (no flashes), then a "New" badge until it is played.
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { createPortal } from "react-dom";
 import { ArrowLeft, Gamepad2, Keyboard, Mic, MousePointerClick, Sparkles, Store, Trophy, UserRound, type LucideIcon } from "lucide-react";
 import { useStore } from "../../lib/store";
 import type { GameAward } from "../../lib/ipc";
@@ -205,13 +206,17 @@ function EnterOverlay({ id, from, stage, loaded, onDone }: {
     return () => fade.cancel();
   }, [grown, loaded, filled]);
 
-  return (
+  // Portalled to <body>: the boxes are viewport coordinates, and any transformed ancestor (the
+  // page's view-swap animation keeps a transform while it fills) would become the containing
+  // block of this position: fixed element and shift the whole grow by that ancestor's offset.
+  return createPortal(
     <div ref={ref} className="gm-enter" aria-hidden="true">
       <Cover id={id} className="gm-enter-cover" />
       <div className="gm-progress">
         {Array.from({ length: SEGMENTS }, (_, i) => <span key={i} className={i < filled ? "on" : ""} />)}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -273,6 +278,10 @@ export default function Games() {
   }, []);
 
   const back = useCallback(() => {
+    // A card already shown for the finished round is dismissed with the game. A mid-round leave
+    // still gets its floating card: the game's unmount cleanup calls onRoundEnd, and its
+    // awardGame promise sets the result only after this runs.
+    setResult(null);
     setMode({ kind: "hub" });
     setSound(null);
     setMod(null);
@@ -418,7 +427,7 @@ export default function Games() {
               <ResultsCard
                 award={result.award}
                 best={result.best}
-                onBack={() => { setResult(null); back(); }}
+                onBack={back}
                 onAgain={playAgain}
               />
             </div>
