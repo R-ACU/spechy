@@ -4,11 +4,15 @@
 //! whisper.cpp has no OpenAI-compatible endpoints, so this pairs with
 //! `custom_stt_api = "whisper_cpp"` and the `/inference` path in `stt.rs`.
 //! Nothing here runs in the background: the server only starts when the user
-//! asks for it, and it is killed when Spechy exits.
+//! asks for it, or when the "local" step of the transcription chain is reached
+//! (`ensure_for_chain`). A server the chain started stops again after the
+//! configured idle time; one the user started stays until the user stops it.
+//! Every server is killed when Spechy exits.
 #![cfg_attr(target_os = "linux", allow(dead_code, unreachable_code, unused_variables))]
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -55,6 +59,15 @@ struct Running {
 
 static SERVER: Mutex<Option<Running>> = Mutex::new(None);
 static INSTALL: Mutex<()> = Mutex::new(());
+/// The running server was started by the transcription chain, not by the user.
+static STARTED_BY_CHAIN: AtomicBool = AtomicBool::new(false);
+/// Last time the chain used the server (ms), for the idle stop.
+static LAST_USE_MS: AtomicI64 = AtomicI64::new(0);
+/// Chain requests running right now; the idle stop never cuts one off.
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static IDLE_WATCH: AtomicBool = AtomicBool::new(false);
+/// Serializes on-demand starts so two dictations never start two servers.
+static CHAIN_START: Mutex<()> = Mutex::new(());
 
 fn flavor(id: &str) -> Option<&'static Flavor> {
     FLAVORS.iter().find(|flavor| flavor.id == id)
@@ -247,6 +260,12 @@ fn system_tar() -> PathBuf {
 /// Start the server for a downloaded model. Any previously started server is
 /// stopped first, so only one port is ever in use.
 pub fn start(model_id: &str, port: u16) -> Result<LocalServerStatus, String> {
+    let status = start_server(model_id, port)?;
+    STARTED_BY_CHAIN.store(false, Ordering::SeqCst);
+    Ok(status)
+}
+
+fn start_server(model_id: &str, port: u16) -> Result<LocalServerStatus, String> {
     stop();
     let model = crate::local_models::catalogue()
         .into_iter()
@@ -307,6 +326,101 @@ pub fn start(model_id: &str, port: u16) -> Result<LocalServerStatus, String> {
         model_path: path.to_string_lossy().to_string(),
     });
     Ok(status())
+}
+
+pub fn started_by_chain() -> bool {
+    STARTED_BY_CHAIN.load(Ordering::SeqCst)
+}
+
+/// The library model the chain starts: the configured one when it is installed,
+/// otherwise the best installed model for this PC.
+fn chain_model(configured: &str) -> Result<String, String> {
+    let installed: Vec<crate::model::LocalModelFit> =
+        crate::local_models::library().into_iter().filter(|fit| fit.installed).collect();
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        if installed.iter().any(|fit| fit.model.id == configured) {
+            return Ok(configured.to_string());
+        }
+        log::warn!("local model {configured} is not installed, using the best installed one");
+    }
+    installed
+        .first()
+        .map(|fit| fit.model.id.clone())
+        .ok_or_else(|| "No local model is downloaded yet. Open the local model library in Settings.".to_string())
+}
+
+/// Port of the running server, if any.
+pub fn running_port() -> Option<u16> {
+    let mut guard = SERVER.lock().ok()?;
+    if matches!(guard.as_mut().map(|run| run.child.try_wait()), Some(Ok(Some(_)))) {
+        *guard = None;
+    }
+    guard.as_ref().map(|run| run.port)
+}
+
+/// Can the chain use a local server at all (a build and a model are installed)?
+pub fn chain_available() -> bool {
+    running_port().is_some() || (!installed_flavors().is_empty() && crate::local_models::library().iter().any(|fit| fit.installed))
+}
+
+/// A request of the chain holds this while it talks to the server.
+pub struct ChainUse;
+
+impl Drop for ChainUse {
+    fn drop(&mut self) {
+        LAST_USE_MS.store(crate::model::now_ms(), Ordering::SeqCst);
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The base url of a running server for the transcription chain, starting one
+/// when none runs (`start_if_needed`). A server the user started is used as it is.
+pub fn ensure_for_chain(model: &str, port: u16, idle_minutes: u32, start_if_needed: bool) -> Result<(String, ChainUse), String> {
+    let _start = CHAIN_START.lock().map_err(|e| e.to_string())?;
+    let port = match running_port() {
+        Some(port) => port,
+        None if !start_if_needed => return Err("The local server is not running".into()),
+        None => {
+            let model_id = chain_model(model)?;
+            let started = Instant::now();
+            start_server(&model_id, port)?;
+            STARTED_BY_CHAIN.store(true, Ordering::SeqCst);
+            log::info!("local server started on demand with {model_id} in {} ms", started.elapsed().as_millis());
+            port
+        }
+    };
+    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    LAST_USE_MS.store(crate::model::now_ms(), Ordering::SeqCst);
+    if started_by_chain() {
+        spawn_idle_watch(idle_minutes);
+    }
+    Ok((format!("http://127.0.0.1:{port}"), ChainUse))
+}
+
+/// Stop a chain-started server once it sat idle for `idle_minutes`.
+fn spawn_idle_watch(idle_minutes: u32) {
+    if IDLE_WATCH.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let idle_ms = i64::from(idle_minutes.max(1)) * 60_000;
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(15));
+            if !started_by_chain() || running_port().is_none() {
+                break;
+            }
+            // Under the start lock: a request that just picked the server up keeps it.
+            let _start = CHAIN_START.lock();
+            let idle = crate::model::now_ms() - LAST_USE_MS.load(Ordering::SeqCst);
+            if IN_FLIGHT.load(Ordering::SeqCst) == 0 && idle >= idle_ms {
+                log::info!("local server idle for {} s, stopping it", idle / 1000);
+                stop();
+                break;
+            }
+        }
+        IDLE_WATCH.store(false, Ordering::SeqCst);
+    });
 }
 
 /// Stop the server this app started. Does nothing when none is running.

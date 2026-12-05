@@ -5,8 +5,9 @@
 //! meter folds away (`Model::fold`), the pill closes around icon plus word in
 //! normal writing, and the word comes in (Halftone: the icon draws itself and the
 //! letters rise one after another, like the PASTED badge always did; Line: the
-//! word opens from the middle). Command and Prompt forge stand at the start of a
-//! recording and give way to the meter once the user speaks.
+//! word opens from the middle). Command, Prompt forge and Scratchpad stand at the start
+//! of a recording and give way to the meter once the user speaks; Scratchpad comes back
+//! instead of Writing while its text is written, and its done word is Added.
 //!
 //! Hints (not pasted, say the clipboard phrase, errors) are one sentence with an
 //! icon in front and shortcuts as real key caps. They stay on one line up to
@@ -140,6 +141,16 @@ impl Want {
             Want::Hint { atoms, .. } => format!("hint:{atoms:?}"),
         }
     }
+
+    /// What the layout depends on besides the sizes. A word that gains the working mark
+    /// (Scratchpad still standing from the start when the writing begins) is laid out
+    /// again in place, without a second entrance.
+    fn layout_id(&self) -> String {
+        match self {
+            Want::Word(spec) if spec.writing => format!("{}|writing", self.key()),
+            _ => self.key(),
+        }
+    }
 }
 
 fn word(text: &str, glyph: Glyph, writing: bool) -> Want {
@@ -234,7 +245,12 @@ fn want(model: &Model) -> Option<Want> {
                 _ if named => None,
                 PillMode::Command => Some(word("Command", Glyph::Terminal, false)),
                 PillMode::Forge => Some(word("Prompt forge", Glyph::Wand, false)),
+                PillMode::Scratchpad => Some(word("Scratchpad", Glyph::StickyNote, false)),
             }
+        }
+        // The scratchpad names itself again while its text is written, instead of Writing.
+        Look::Process if model.process_mode == PillMode::Scratchpad => {
+            Some(word("Scratchpad", Glyph::StickyNote, true))
         }
         Look::Process => Some(word("Writing", Glyph::Pen, true)),
         Look::Done => match model.done_tag {
@@ -243,6 +259,7 @@ fn want(model: &Model) -> Option<Want> {
             }
             Some(DoneTag::Clipboard) => Some(word("Clipboard", Glyph::ClipboardCheck, false)),
             Some(DoneTag::Copied) => Some(word("Copied", Glyph::Copy, false)),
+            Some(DoneTag::Scratchpad) => Some(word("Added", Glyph::Check, false)),
             _ => Some(word("Pasted", Glyph::Check, false)),
         },
         Look::Error => hint_atoms(model).map(|(atoms, glyph, error)| Want::Hint { atoms, glyph, error }),
@@ -420,7 +437,7 @@ pub(super) fn sync(model: &mut Model, m: &Metrics, raster: &mut dyn TextRaster) 
     let layout_key = |key: &str| format!("{key}|{}|{}|{}|{}", m.text_px, m.key_px, m.s, max);
     let laid: Option<(String, String, Content)> = want.map(|want| {
         let key = want.key();
-        let lk = layout_key(&key);
+        let lk = layout_key(&want.layout_id());
         if let Some(current) = model.whole.current().filter(|layer| layer.layout_key == lk) {
             return (key, lk, current.content.clone());
         }
@@ -990,6 +1007,57 @@ mod tests {
             let m = Metrics::new(1.0, 1.0);
             let g = geometry(&driver.model, &m, driver.width, driver.height, MARGIN as i32 + DROP as i32);
             assert!(hit_areas(&driver.model, &g).confirm.is_some());
+        }
+    }
+
+    /// The scratchpad chord names itself at the start like Command, gives way to the
+    /// meter once the user speaks, comes back instead of Writing while its text is
+    /// written and ends on Added. A retry (processing from idle) writes as usual.
+    #[test]
+    fn the_scratchpad_names_itself_while_recording_and_writing() {
+        for style in WHOLE {
+            let mut driver = Driver::new();
+            driver.style = Some(style);
+            let mut raster = FakeRaster::new();
+            let rec = |level: f32| PillState::Recording { level, live_text: String::new(), mode: PillMode::Scratchpad };
+            let key = |driver: &Driver| driver.model.whole.current().map(|l| l.key.clone());
+            settle(&mut driver, &rec(0.0), 1.5, 1.0, 1.0, &mut raster);
+            assert_eq!(key(&driver).as_deref(), Some("word:Scratchpad"), "{style:?}");
+            assert!(driver.model.w.t < PILL_WIDTH && driver.model.fold.v > 0.99, "{style:?}: the pill closes around it");
+            settle(&mut driver, &rec(0.5), 1.0, 1.0, 1.0, &mut raster);
+            assert!(driver.model.whole.current().is_none(), "{style:?}: speaking brings the meter");
+            settle(&mut driver, &PillState::Processing, 1.0, 1.0, 1.0, &mut raster);
+            let layer = driver.model.whole.current().expect("a word while writing");
+            assert_eq!(layer.key, "word:Scratchpad", "{style:?}: not Writing");
+            let Content::Word { spec, .. } = &layer.content else { panic!("a word") };
+            assert!(spec.writing && spec.glyph == Glyph::StickyNote, "{style:?}: the working mark follows");
+            settle(&mut driver, &PillState::Done { tag: Some(DoneTag::Scratchpad) }, 1.0, 1.0, 1.0, &mut raster);
+            assert_eq!(key(&driver).as_deref(), Some("word:Added"), "{style:?}");
+            settle(&mut driver, &PillState::Done { tag: None }, 1.0, 1.0, 1.0, &mut raster);
+            settle(&mut driver, &PillState::Processing, 1.0, 1.0, 1.0, &mut raster);
+            assert_eq!(key(&driver).as_deref(), Some("word:Writing"), "{style:?}: a retry writes as usual");
+        }
+    }
+
+    /// Released before the meter took over: the start word stays and only gains the
+    /// working mark, no second entrance.
+    #[test]
+    fn a_short_scratchpad_press_keeps_its_word_into_the_writing() {
+        for style in WHOLE {
+            let mut driver = Driver::new();
+            driver.style = Some(style);
+            let mut raster = FakeRaster::new();
+            let rec = PillState::Recording { level: 0.6, live_text: String::new(), mode: PillMode::Scratchpad };
+            settle(&mut driver, &rec, 0.4, 1.0, 1.0, &mut raster);
+            let born = driver.model.whole.current().map(|l| l.born).expect("the word stands");
+            let width = driver.model.w.t;
+            settle(&mut driver, &PillState::Processing, 0.5, 1.0, 1.0, &mut raster);
+            let layer = driver.model.whole.current().expect("still the word");
+            assert_eq!(layer.born, born, "{style:?}: same layer");
+            let Content::Word { spec, .. } = &layer.content else { panic!("a word") };
+            assert!(spec.writing, "{style:?}: the working mark came in place");
+            assert!(driver.model.w.t > width, "{style:?}: the pill makes room for the mark");
+            assert_eq!(driver.model.whole.layers.len(), 1);
         }
     }
 

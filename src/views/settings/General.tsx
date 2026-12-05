@@ -92,13 +92,16 @@ export default function General() {
       </Group>
 
       {editHotkeys && (
-        <Dialog title="Change shortcuts" onClose={() => setEditHotkeys(null)}>
+        <Dialog title="Change shortcuts" onClose={() => setEditHotkeys(null)} className="set-keys-dialog">
           <p className="muted set-dialog-hint">Click a field and press the key combination you want.</p>
-          <ChordRecorder label="Push to talk" value={editHotkeys.pushToTalk} onChange={(v) => setEditHotkeys({ ...editHotkeys, pushToTalk: v })} />
-          <ChordRecorder label="Hands-free toggle" value={editHotkeys.handsFree} onChange={(v) => setEditHotkeys({ ...editHotkeys, handsFree: v })} />
-          <ChordRecorder label="Command mode" value={editHotkeys.command} onChange={(v) => setEditHotkeys({ ...editHotkeys, command: v })} />
-          <ChordRecorder label="Prompt forge" value={editHotkeys.prompt} onChange={(v) => setEditHotkeys({ ...editHotkeys, prompt: v })} />
-          <ChordRecorder label="Paste last dictation" value={editHotkeys.pasteLast} onChange={(v) => setEditHotkeys({ ...editHotkeys, pasteLast: v })} />
+          <div className="set-rec-grid">
+            <ChordRecorder label="Push to talk" value={editHotkeys.pushToTalk} onChange={(v) => setEditHotkeys({ ...editHotkeys, pushToTalk: v })} />
+            <ChordRecorder label="Hands-free toggle" value={editHotkeys.handsFree} onChange={(v) => setEditHotkeys({ ...editHotkeys, handsFree: v })} />
+            <ChordRecorder label="Command mode" value={editHotkeys.command} onChange={(v) => setEditHotkeys({ ...editHotkeys, command: v })} />
+            <ChordRecorder label="Prompt forge" value={editHotkeys.prompt} onChange={(v) => setEditHotkeys({ ...editHotkeys, prompt: v })} />
+            <ChordRecorder label="Scratchpad" value={editHotkeys.scratchpad} onChange={(v) => setEditHotkeys({ ...editHotkeys, scratchpad: v })} />
+            <ChordRecorder label="Paste last dictation" value={editHotkeys.pasteLast} onChange={(v) => setEditHotkeys({ ...editHotkeys, pasteLast: v })} />
+          </div>
           <div className="dialog-actions">
             <Button variant="ghost" onClick={() => setEditHotkeys(null)}>Cancel</Button>
             <Button onClick={() => { void update({ hotkeys: editHotkeys }); setEditHotkeys(null); }}>Save</Button>

@@ -8,17 +8,20 @@ import { themeById } from "./themes/registry";
 import { defaultSettings, MOCK, safe } from "./lib/fallback";
 import Sidebar from "./components/Sidebar";
 import TitleBar from "./components/TitleBar";
+import CloseHint from "./components/CloseHint";
 import Toasts, { type ToastItem } from "./components/Toasts";
 import Home from "./views/Home";
 import Insights from "./views/Insights";
 import Dictionary from "./views/Dictionary";
 import Snippets from "./views/Snippets";
+import Scratchpad from "./views/Scratchpad";
 import Style from "./views/Style";
 import Help from "./views/Help";
 import SettingsView from "./views/settings/Settings";
 import Onboarding from "./views/Onboarding";
 import { cachedTheme, useTheme } from "./lib/theme";
 import { revealWindow } from "./lib/reveal";
+import { isHidden } from "./lib/nav";
 import ThemeLayer from "./themes/ThemeLayer";
 
 // Games are loaded on demand so the main bundle stays small.
@@ -149,6 +152,14 @@ export default function App() {
   const payoutChecked = useRef(false);
   const viewRef = useRef(view);
   viewRef.current = view;
+
+  // A page switched off in Settings > Sidebar while it is open makes way for Home. Only the
+  // moment of hiding counts: the update bell may still open a hidden Help page on purpose.
+  const hiddenKey = (settings.sidebarHidden ?? []).join(",");
+  useEffect(() => {
+    if (isHidden(settings.sidebarHidden, viewRef.current)) setView("home");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hiddenKey]);
   useEffect(() => {
     if (!settings.onboarded || payoutChecked.current) return;
     payoutChecked.current = true;
@@ -186,6 +197,7 @@ export default function App() {
       case "insights": return <Insights />;
       case "dictionary": return <Dictionary />;
       case "snippets": return <Snippets />;
+      case "scratchpad": return <Scratchpad />;
       case "style": return <Style />;
       case "games": return <Suspense fallback={null}><Games /></Suspense>;
       case "help": return <Help />;
@@ -216,6 +228,8 @@ export default function App() {
               </main>
             </div>
             {settingsOpen && <SettingsView open={settingsOpen} onClose={() => setSettingsOpen(false)} initialSection={settingsSection} />}
+            {/* Only in the shell: never during the onboarding. */}
+            <CloseHint phase={state.phase} theme={settings.theme} />
           </>
         )}
         <Toasts items={toasts} onDone={dismiss} />

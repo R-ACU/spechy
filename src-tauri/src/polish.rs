@@ -1,6 +1,7 @@
 //! Cleaning up a raw transcript: deterministic snippet and dictionary passes
 //! around an optional LLM polish step.
 
+use crate::chain::{Failure, Link, Stage};
 use crate::model::{DictionaryEntry, Settings, Snippet};
 use crate::stt::{join_url, GROQ_BASE, OPENROUTER_BASE};
 use crate::winutil::ForegroundApp;
@@ -403,9 +404,47 @@ struct ChatTarget {
 }
 
 /// Resolve `polish_provider` into a concrete endpoint, or say what is missing.
+#[cfg(test)]
 fn polish_target(settings: &Settings) -> Result<ChatTarget, String> {
+    target_for(settings, &settings.providers.polish_provider)
+}
+
+/// The cleanup chain: the main provider, then the configured fallbacks that are set
+/// up. An unusable main provider is skipped when a fallback can take over.
+fn polish_links(settings: &Settings) -> Result<Vec<Link>, String> {
     let p = &settings.providers;
-    match p.polish_provider.as_str() {
+    let mut links: Vec<Link> = Vec::new();
+    let primary = match p.polish_provider.as_str() {
+        "groq" | "custom" | "cloudflare" => p.polish_provider.as_str(),
+        _ => "openrouter",
+    };
+    let first_error = match target_for(settings, primary) {
+        Ok(_) => {
+            links.push(Link::new(crate::chain::provider_id(primary).unwrap_or("openrouter")));
+            None
+        }
+        Err(error) => Some(error),
+    };
+    for name in &p.polish_fallbacks {
+        let Some(id) = crate::chain::provider_id(name).filter(|id| *id != "local") else { continue };
+        if links.iter().any(|l| l.provider == id) {
+            continue;
+        }
+        match target_for(settings, id) {
+            Ok(_) => links.push(Link::new(id)),
+            Err(error) => log::warn!("cleanup fallback {id} is not set up: {error}"),
+        }
+    }
+    if links.is_empty() {
+        return Err(first_error.unwrap_or_else(|| "No cleanup provider is set up. Add one in Settings.".into()));
+    }
+    Ok(links)
+}
+
+/// The endpoint of one cleanup provider, or what is missing for it.
+fn target_for(settings: &Settings, provider: &str) -> Result<ChatTarget, String> {
+    let p = &settings.providers;
+    match provider {
         "groq" => {
             if p.groq_api_key.trim().is_empty() {
                 return Err("No Groq API key is set. Add one in Settings.".into());
@@ -436,6 +475,19 @@ fn polish_target(settings: &Settings) -> Result<ChatTarget, String> {
                 label: "Your server",
             })
         }
+        "cloudflare" => {
+            crate::stt::cloudflare_ready(p)?;
+            if p.cloudflare_polish_model.trim().is_empty() {
+                return Err("No cleanup model is selected for your Cloudflare Worker. Pick one in Settings.".into());
+            }
+            Ok(ChatTarget {
+                base_url: p.cloudflare_base_url.trim().into(),
+                api_key: p.cloudflare_api_key.trim().into(),
+                model: p.cloudflare_polish_model.trim().into(),
+                openrouter: false,
+                label: "Cloudflare",
+            })
+        }
         _ => {
             if p.openrouter_api_key.trim().is_empty() {
                 return Err("No OpenRouter API key is set. Add one in Settings.".into());
@@ -454,10 +506,22 @@ fn polish_target(settings: &Settings) -> Result<ChatTarget, String> {
     }
 }
 
+/// One chat completion through the cleanup chain: the first provider that answers wins.
+fn chat(settings: &Settings, system: &str, user: &str, temperature: f64) -> Result<String, String> {
+    let links = polish_links(settings)?;
+    crate::chain::run(Stage::Polish, &links, |provider| {
+        #[cfg(test)]
+        if let Some(answer) = tests::fake_chat(provider) {
+            return answer;
+        }
+        let target = target_for(settings, provider)?;
+        chat_once(&target, provider, system, user, temperature)
+    })
+}
+
 /// One chat completion against any OpenAI-compatible endpoint. An empty key means
 /// the endpoint gets no Authorization header (local servers usually want none).
-fn chat(settings: &Settings, system: &str, user: &str, temperature: f64) -> Result<String, String> {
-    let target = polish_target(settings)?;
+fn chat_once(target: &ChatTarget, provider: &str, system: &str, user: &str, temperature: f64) -> Result<String, Failure> {
     let mut payload = serde_json::json!({
         "model": target.model,
         "temperature": temperature,
@@ -468,7 +532,7 @@ fn chat(settings: &Settings, system: &str, user: &str, temperature: f64) -> Resu
     });
     // Groq's reasoning models think before answering unless told not to: that only adds
     // latency to a cleanup (measured: qwen3.8-27b answers in 0.5 to 0.8 s with "none").
-    if target.base_url == GROQ_BASE {
+    if target.base_url == GROQ_BASE || provider == "cloudflare" {
         if let Some(effort) = groq_reasoning_effort(&target.model) {
             payload["reasoning_effort"] = serde_json::json!(effort);
         }
@@ -483,12 +547,15 @@ fn chat(settings: &Settings, system: &str, user: &str, temperature: f64) -> Resu
         request = request.set("HTTP-Referer", "https://remos.systems").set("X-Title", "Spechy");
     }
     let json: serde_json::Value = match request.send_json(payload) {
-        Ok(r) => r.into_json().map_err(|e| format!("{} sent an unreadable answer: {e}", target.label))?,
-        Err(e) => return Err(crate::stt::map_error(target.label, e)),
+        Ok(r) => {
+            crate::chain::note_success(Stage::Polish, provider, |name| r.header(name).map(str::to_string));
+            r.into_json().map_err(|e| format!("{} sent an unreadable answer: {e}", target.label))?
+        }
+        Err(e) => return Err(crate::chain::failure_from(target.label, e)),
     };
     let content = strip_thinking(&crate::stt::chat_content(&json));
     if content.trim().is_empty() {
-        return Err(format!("{} returned an empty answer", target.label));
+        return Err(Failure::plain(format!("{} returned an empty answer", target.label)));
     }
     Ok(strip_wrapping(&content))
 }
@@ -537,12 +604,17 @@ pub fn polish(ctx: PolishContext) -> Result<PolishResult, String> {
     // everyday cleanup is switched off, and says so when no model is set up
     // instead of quietly pasting the raw transcript.
     if ctx.prompt_mode && !after_dict.trim().is_empty() {
-        if let Err(missing) = polish_target(ctx.settings) {
+        if let Err(missing) = polish_links(ctx.settings) {
             return Err(format!("Prompt forge needs a cleanup model. {missing}"));
         }
     }
+    // Very short dictations skip the model when the user asked for that: measured on
+    // Remo's history, the cleanup almost never changes a word there (see AGENTS.md).
+    let min_words = ctx.settings.providers.polish_min_words as usize;
+    let too_short = !ctx.prompt_mode && min_words > 0 && clip_marks == 0 && after_dict.split_whitespace().count() <= min_words;
     let polish_possible = (ctx.settings.providers.polish_enabled || ctx.prompt_mode)
-        && polish_target(ctx.settings).is_ok()
+        && !too_short
+        && polish_links(ctx.settings).is_ok()
         && !after_dict.trim().is_empty();
 
     if !polish_possible {
@@ -1018,6 +1090,110 @@ mod tests {
             }
         });
         (format!("http://{address}/v1"), seen_rx)
+    }
+
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Scripted chat answers per provider for chain tests (None = real requests).
+        static FAKE_CHAT: RefCell<Option<Vec<(&'static str, Result<String, Failure>)>>> = const { RefCell::new(None) };
+        static CHAT_CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn fake_chat(provider: &str) -> Option<Result<String, Failure>> {
+        FAKE_CHAT.with(|fake| {
+            let fake = fake.borrow();
+            let answers = fake.as_ref()?;
+            CHAT_CALLS.with(|calls| calls.borrow_mut().push(provider.to_string()));
+            Some(
+                answers
+                    .iter()
+                    .find(|(p, _)| *p == provider)
+                    .map(|(_, answer)| answer.clone())
+                    .unwrap_or_else(|| panic!("{provider} was asked but has no scripted answer")),
+            )
+        })
+    }
+
+    fn script_chat(answers: Vec<(&'static str, Result<String, Failure>)>) {
+        FAKE_CHAT.with(|fake| *fake.borrow_mut() = Some(answers));
+        CHAT_CALLS.with(|calls| calls.borrow_mut().clear());
+    }
+
+    fn chat_calls() -> Vec<String> {
+        CHAT_CALLS.with(|calls| calls.borrow().clone())
+    }
+
+    /// Groq first, the Cloudflare Worker as fallback.
+    fn chain_settings() -> Settings {
+        let mut s = Settings::default();
+        s.providers.polish_provider = "groq".into();
+        s.providers.groq_api_key = "gsk_test".into();
+        s.providers.polish_fallbacks = vec!["cloudflare".into()];
+        s.providers.cloudflare_base_url = "https://worker.test/v1".into();
+        s.providers.cloudflare_api_key = "token".into();
+        s
+    }
+
+    #[test]
+    fn a_rate_limited_cleanup_hands_over_to_the_next_provider() {
+        let _serial = crate::chain::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::chain::clear_blocks();
+        let settings = chain_settings();
+        let app = ForegroundApp::default();
+        let limited = Failure { message: "Groq: rate limited, try again".into(), limited: true, pause: Some(std::time::Duration::from_secs(120)), shared_quota: false };
+        script_chat(vec![("groq", Err(limited)), ("cloudflare", Ok("Das ist ein Test, mit Komma.".into()))]);
+        let result = polish(ctx_for("das ist ein test mit komma", &settings, &[], &[], &app)).unwrap();
+        assert_eq!(result.text, "Das ist ein Test, mit Komma.");
+        assert_eq!(chat_calls(), ["groq", "cloudflare"]);
+        // Groq stays paused for cleanup until its reset; transcription is not affected.
+        script_chat(vec![("cloudflare", Ok("Noch ein Satz.".into()))]);
+        polish(ctx_for("noch ein satz", &settings, &[], &[], &app)).unwrap();
+        assert_eq!(chat_calls(), ["cloudflare"]);
+        assert!(crate::chain::blocked_until(Stage::Stt, "groq").is_none());
+        crate::chain::clear_blocks();
+    }
+
+    #[test]
+    fn a_failed_cleanup_chain_reports_the_error() {
+        let _serial = crate::chain::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::chain::clear_blocks();
+        let settings = chain_settings();
+        let app = ForegroundApp::default();
+        script_chat(vec![("groq", Err(Failure::plain("Groq: no connection"))), ("cloudflare", Err(Failure::plain("Cloudflare: no connection")))]);
+        // pipeline::finish pastes the raw transcript on this error.
+        assert_eq!(polish(ctx_for("hallo welt", &settings, &[], &[], &app)).unwrap_err(), "Cloudflare: no connection");
+    }
+
+    #[test]
+    fn short_dictations_skip_the_model_when_asked_to() {
+        let mut settings = chain_settings();
+        settings.providers.polish_min_words = 3;
+        let app = ForegroundApp::default();
+        // No scripted answer for anybody: a model call would panic.
+        script_chat(vec![]);
+        let result = polish(ctx_for("ja passt", &settings, &[], &[], &app)).unwrap();
+        assert_eq!(result.text, "ja passt");
+        assert!(chat_calls().is_empty());
+        // Longer dictations still go to the model.
+        script_chat(vec![("groq", Ok("Das ist schon länger.".into()))]);
+        assert_eq!(polish(ctx_for("das ist schon länger", &settings, &[], &[], &app)).unwrap().text, "Das ist schon länger.");
+        // Prompt forge is never skipped.
+        script_chat(vec![("groq", Ok("Write a test.".into()))]);
+        let mut ctx = ctx_for("write test", &settings, &[], &[], &app);
+        ctx.prompt_mode = true;
+        assert_eq!(polish(ctx).unwrap().text, "Write a test.");
+    }
+
+    #[test]
+    fn the_cleanup_chain_leaves_out_providers_without_setup() {
+        let mut settings = chain_settings();
+        settings.providers.polish_fallbacks = vec!["local".into(), "openrouter".into(), "cloudflare".into()];
+        assert_eq!(polish_links(&settings).unwrap(), vec![Link::new("groq"), Link::new("cloudflare")]);
+        settings.providers.groq_api_key.clear();
+        assert_eq!(polish_links(&settings).unwrap(), vec![Link::new("cloudflare")]);
+        settings.providers.polish_fallbacks.clear();
+        assert!(polish_links(&settings).is_err());
     }
 
     fn custom_polish_settings(base_url: &str) -> Settings {

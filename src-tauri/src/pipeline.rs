@@ -13,7 +13,7 @@ use crate::audio::Recorder;
 use crate::failed::{Part, Pending};
 use crate::model::{
     new_id, now_ms, DictationMode, DictationState, FailedDictation, HistoryEntry, Phase, Toast, EV_HISTORY_ADDED,
-    EV_STATE, EV_TOAST,
+    EV_SCRATCHPAD, EV_STATE, EV_TOAST,
 };
 use crate::pill::{DoneTag, PillMode, PillState};
 use crate::sound::SoundKind;
@@ -23,7 +23,24 @@ fn pill_mode(mode: DictationMode) -> PillMode {
     match mode {
         DictationMode::Command => PillMode::Command,
         DictationMode::Prompt => PillMode::Forge,
+        DictationMode::Scratchpad => PillMode::Scratchpad,
         DictationMode::PushToTalk | DictationMode::HandsFree => PillMode::Dictate,
+    }
+}
+
+/// History, Insights and "Not transcribed" name a scratchpad dictation's target like an
+/// app: Spechy's own process with the title "Scratchpad". Cleanup sees the same, so the
+/// style rules of the app in front do not apply (a rule matching "scratchpad" does).
+const SCRATCHPAD_APP: &str = "spechy.exe";
+const SCRATCHPAD_TITLE: &str = "Scratchpad";
+
+/// The app name and title a finished dictation is filed under: the scratchpad for its own
+/// chord, otherwise the app it was recorded from.
+fn target_label(mode: DictationMode, process: String, title: String) -> (String, String) {
+    if mode == DictationMode::Scratchpad {
+        (SCRATCHPAD_APP.to_string(), SCRATCHPAD_TITLE.to_string())
+    } else {
+        (process, title)
     }
 }
 
@@ -291,13 +308,7 @@ pub fn init(handle: AppHandle) {
     // Unmutes apps a crashed run left muted.
     crate::ducking::init();
 
-    let config = crate::hotkey::HotkeyConfig {
-        push_to_talk: settings.hotkeys.push_to_talk.clone(),
-        hands_free: settings.hotkeys.hands_free.clone(),
-        command: settings.hotkeys.command.clone(),
-        prompt: settings.hotkeys.prompt.clone(),
-        paste_last: settings.hotkeys.paste_last.clone(),
-    };
+    let config = crate::hotkey::HotkeyConfig::from_settings(&settings.hotkeys);
     if let Err(e) = crate::hotkey::start(config, on_hotkey) {
         log::error!("the keyboard hook could not be installed: {e}");
         #[cfg(target_os = "linux")]
@@ -338,6 +349,8 @@ fn on_hotkey(event: crate::hotkey::HotkeyEvent) {
         E::CommandUp => stop_if(DictationMode::Command),
         E::PromptDown => begin_or_convert(DictationMode::Prompt),
         E::PromptUp => stop_if(DictationMode::Prompt),
+        E::ScratchpadDown => begin_or_convert(DictationMode::Scratchpad),
+        E::ScratchpadUp => stop_if(DictationMode::Scratchpad),
         E::HandsFreeToggle => match recording_mode() {
             // Space added to a running push-to-talk press locks it into hands-free.
             Some(DictationMode::PushToTalk) => convert_to_hands_free(),
@@ -404,7 +417,7 @@ fn start_held(mode: DictationMode) {
     }
 }
 
-/// A longer chord (command, prompt) that grew out of a push-to-talk press takes
+/// A longer chord (command, prompt, scratchpad) that grew out of a push-to-talk press takes
 /// the running recording over instead of stopping it and opening the microphone
 /// again: nothing said so far is lost and no second dictation races the first.
 fn begin_or_convert(mode: DictationMode) {
@@ -1134,6 +1147,9 @@ fn finish(
     let _ = std::fs::write(crate::settings::data_dir().join("last-recording.wav"), &wav);
 
     let JobDetails { mode, generation, target_hwnd, target_process, target_title, selection } = job;
+    // A scratchpad dictation is filed under the scratchpad, also when it fails and waits
+    // for a retry under "Not transcribed".
+    let (target_process, target_title) = target_label(mode, target_process, target_title);
 
     // 1) Transcribe the last (or only) chunk plus any segment that failed earlier.
     if wav.len() > 1024 {
@@ -1301,10 +1317,11 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
         return Ok(());
     }
 
-    // 3) Deliver to the app we recorded from. The scratchpad page is gone, so the
-    // old `scratchpad_pinned` setting is ignored: a pinned value left over from an
-    // older version must never swallow dictations into a page nobody can open.
+    // 3) Deliver. The scratchpad chord appends to the scratchpad; everything else goes to
+    // the app we recorded from. The old `scratchpad_pinned` setting stays ignored: a pin
+    // left over from an older version must never send every dictation there.
     // Spechy's own window is a normal target too (onboarding practice box).
+    let scratchpad = delivery.mode == DictationMode::Scratchpad;
     let mut landed = DoneTag::Pasted;
     let mut jumped_back = false;
     // With "return to the start window" off, the text goes to whatever is in front now.
@@ -1313,6 +1330,8 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
     // paste instead (a started-on-the-desktop dictation goes to the window in front now).
     let mut no_field = false;
     let target = match delivery.target {
+        // The scratchpad takes the text itself: no window, no Ctrl+V.
+        _ if scratchpad => None,
         Some(start) => {
             let follow_front = !settings.return_to_start_window && delivery.mode != DictationMode::Command;
             let front = crate::winutil::foreground_app().hwnd;
@@ -1322,7 +1341,9 @@ fn deliver(raw: &str, settings: &crate::model::Settings, delivery: Delivery) -> 
         }
         None => None,
     };
-    if no_field {
+    if scratchpad {
+        landed = append_to_scratchpad(&text)?;
+    } else if no_field {
         log::info!("dictation {}: no window that takes text, not pasted", delivery.generation);
         crate::pill::set_paste_key(&settings.hotkeys.paste_last);
         landed = DoneTag::NotPasted;
@@ -1428,6 +1449,24 @@ fn paste_target(start: isize, front: isize, follow_front: bool, is_shell: impl F
         Some(start)
     } else {
         usable(front).then_some(front)
+    }
+}
+
+/// Puts a finished scratchpad dictation at the end of the scratchpad and hands the whole
+/// text to an open Scratchpad page. If the database refuses, the text goes to the
+/// clipboard so nothing said is lost.
+fn append_to_scratchpad(text: &str) -> Result<DoneTag, String> {
+    match crate::db::append_scratchpad(text) {
+        Ok(all) => {
+            if let Some(app) = app() {
+                let _ = app.emit(EV_SCRATCHPAD, &all);
+            }
+            Ok(DoneTag::Scratchpad)
+        }
+        Err(e) => {
+            let _ = crate::paste::set_clipboard(text);
+            Err(format!("The scratchpad could not be saved, the text is on the clipboard. {e}"))
+        }
     }
 }
 
@@ -1670,6 +1709,24 @@ mod tests {
     }
 
     #[test]
+    fn scratchpad_dictations_are_filed_under_the_scratchpad() {
+        let label = |mode| target_label(mode, "code.exe".into(), "main.rs - Visual Studio Code".into());
+        assert_eq!(label(DictationMode::Scratchpad), ("spechy.exe".to_string(), "Scratchpad".to_string()));
+        for mode in [DictationMode::PushToTalk, DictationMode::HandsFree, DictationMode::Command, DictationMode::Prompt] {
+            assert_eq!(label(mode).0, "code.exe", "{mode:?} keeps the app it was recorded from");
+        }
+        // The pill names the scratchpad, the other modes as before.
+        assert_eq!(pill_mode(DictationMode::Scratchpad), PillMode::Scratchpad);
+        assert_eq!(pill_mode(DictationMode::PushToTalk), PillMode::Dictate);
+        assert_eq!(pill_mode(DictationMode::Prompt), PillMode::Forge);
+        // The coding app the user was in does not turn the scratchpad note into code mode.
+        let mut settings = crate::model::Settings::default();
+        settings.vibe_coding = true;
+        assert!(is_vibe_app(&settings, "code.exe"));
+        assert!(!is_vibe_app(&settings, &label(DictationMode::Scratchpad).0));
+    }
+
+    #[test]
     fn failed_dictation_does_not_block_update() {
         assert!(!phase_is_busy(Phase::Idle));
         assert!(!phase_is_busy(Phase::Error), "a failed dictation leaves Error behind, nothing runs");
@@ -1726,6 +1783,22 @@ mod tests {
         let mut parts = vec![Part::Text("first minute".into()), Part::Audio(loud_wav())];
         let before = parts.clone();
         assert!(transcribe_parts(&mut parts, &settings, &Vocabulary { words: Vec::new(), short: Vec::new() }).is_err());
+        assert_eq!(parts, before);
+    }
+
+    #[test]
+    fn a_whole_failed_chain_keeps_every_part_for_the_retry() {
+        // Main provider and fallback both refuse (nothing listens on port 9): the
+        // error reaches `finish`, which files the dictation under "Not transcribed".
+        let mut settings = custom_settings("http://127.0.0.1:9/v1");
+        settings.providers.stt_provider = "cloudflare".into();
+        settings.providers.cloudflare_base_url = "http://127.0.0.1:9/v1".into();
+        settings.providers.cloudflare_api_key = "token".into();
+        settings.providers.stt_fallbacks = vec!["custom".into()];
+        let mut parts = vec![Part::Text("first minute".into()), Part::Audio(loud_wav())];
+        let before = parts.clone();
+        let error = transcribe_parts(&mut parts, &settings, &Vocabulary { words: Vec::new(), short: Vec::new() }).unwrap_err();
+        assert!(error.contains("Your server"), "{error}");
         assert_eq!(parts, before);
     }
 

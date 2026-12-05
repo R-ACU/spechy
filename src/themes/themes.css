@@ -236,6 +236,16 @@
 :root:is([data-skin="halftone"], [data-skin="ascii"], [data-skin="genesis"], [data-skin="bloom"], [data-skin="horizon"]) .hist-row:hover + .hist-row::before { opacity: 0; }
 :root:is([data-skin="halftone"], [data-skin="ascii"], [data-skin="genesis"], [data-skin="bloom"], [data-skin="horizon"]) .hist-time { color: var(--text-3); font-variant-numeric: tabular-nums; }
 
+/* Scratchpad over the field: glass like the history card, a little denser so long text stays easy to read. */
+:root:is([data-skin="halftone"], [data-skin="ascii"], [data-skin="genesis"], [data-skin="bloom"], [data-skin="horizon"]) .scr-area {
+  background: color-mix(in srgb, var(--surface) 62%, transparent);
+  border-color: color-mix(in srgb, var(--text) 10%, transparent);
+  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+}
+:root:is([data-skin="halftone"], [data-skin="ascii"], [data-skin="genesis"], [data-skin="bloom"], [data-skin="horizon"]) .scr-area:focus {
+  border-color: color-mix(in srgb, var(--text) 22%, transparent);
+}
+
 /* Onboarding over the field: the field runs behind the whole window, the card is the same glass as Settings. */
 :root:is([data-skin="halftone"], [data-skin="ascii"], [data-skin="genesis"], [data-skin="bloom"], [data-skin="horizon"]) .onb { background: transparent; }
 :root:is([data-skin="halftone"], [data-skin="ascii"], [data-skin="genesis"], [data-skin="bloom"], [data-skin="horizon"]) .onb-card {

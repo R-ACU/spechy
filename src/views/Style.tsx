@@ -1,6 +1,7 @@
 import { Plus, Trash2 } from "lucide-react";
 import type { AppStyleRule, Tone } from "../lib/ipc";
 import { useStore } from "../lib/store";
+import { cleanupReady as providerCleanupReady } from "../lib/providerChain";
 import { Button, IconButton, Listbox, Toggle } from "../components/ui";
 
 const TONES: { id: Tone; label: string; desc: string }[] = [
@@ -16,11 +17,7 @@ export default function Style() {
   const style = settings.style;
   const rules = style.appRules;
   const provider = settings.providers;
-  const cleanupReady = provider.polishProvider === "custom"
-    ? !!(provider.customPolishBaseUrl.trim() && provider.customPolishModel.trim())
-    : provider.polishProvider === "groq"
-      ? !!(provider.groqApiKey.trim() && provider.groqPolishModel.trim())
-      : !!(provider.openrouterApiKey.trim() && provider.polishModel.trim());
+  const cleanupReady = providerCleanupReady(provider);
 
   const saveStyle = (patch: Partial<typeof style>) => void update({ style: patch });
 

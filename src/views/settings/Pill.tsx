@@ -1,16 +1,16 @@
-// Settings > Pill: the look of the floating pill, its size and when it shows.
+// Settings > Pill: the look of the floating pill, its size, its height and when it shows.
 // The style cards show pictures from the native renderer (`pill_styles`), so they never
-// drift from the real pill. Moving the size slider or picking a style shows the real pill
-// at the bottom of the screen for a moment (`pill_preview`, recording look, no microphone);
-// leaving the page ends it. The style list comes from the backend: a new style needs no
-// change here.
+// drift from the real pill. Moving the size or position slider or picking a style shows the
+// real pill on screen for a moment (`pill_preview`, recording look, no microphone); leaving
+// the page ends it. The style list comes from the backend: a new style needs no change here.
 // Keyboard: arrow keys, Home and End move between cards, Enter or Space applies.
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Check } from "lucide-react";
 import { api, type PillStyleCard } from "../../lib/ipc";
 import { safeCall, safeVoid } from "../../lib/mock";
 import { useStore } from "../../lib/store";
-import { Toggle } from "../../components/ui";
+import { Button, Toggle } from "../../components/ui";
+import { rangeForHeight, sliderOffset, type OffsetRange } from "../../lib/pillPosition";
 import { Group, Row } from "./parts";
 
 const PILL_MIN = 40;
@@ -39,49 +39,63 @@ function useStyleCards() {
   return { cards: cards ?? [], dpr };
 }
 
-export default function PillSection() {
-  const { settings, update } = useStore();
-  const updateRef = useRef(update);
-  updateRef.current = update;
-  const { cards, dpr } = useStyleCards();
-  const current = cards.some((c) => c.id === settings.pillStyle) ? settings.pillStyle : "halftone";
+/** Range of the position slider: the backend knows the primary monitor; the browser preview
+ *  falls back to the screen the page is on. */
+function useOffsetRange(): OffsetRange {
+  const [range, setRange] = useState<OffsetRange>(() => rangeForHeight(window.screen.availHeight));
+  useEffect(() => {
+    let dead = false;
+    void safeCall(() => api.pillOffsetRange(), "pillOffsetRange", null as OffsetRange | null).then((r) => {
+      if (!dead && r && r.max >= r.min) setRange(r);
+    });
+    return () => { dead = true; };
+  }, []);
+  return range;
+}
 
-  // ---- size: live preview while dragging, saved shortly after the last change
-  const [pillScale, setPillScale] = useState(settings.pillScale);
+/** A slider that shows the real pill while it moves and saves shortly after the last change.
+ *  `preview(holdMs, value)` shows the pill; without a value it only extends or shortens it. */
+function useLiveSlider(saved: number, store: (v: number) => void, preview: (holdMs: number, v?: number) => void) {
+  const [value, setValue] = useState(saved);
   const pending = useRef<number | null>(null);
   const saveTimer = useRef<number | null>(null);
   const held = useRef(false);
   const grab = useRef<AbortController | null>(null);
+  const storeRef = useRef(store);
+  storeRef.current = store;
+  const previewRef = useRef(preview);
+  previewRef.current = preview;
+  const valueRef = useRef(value);
+  valueRef.current = value;
 
   // Follow changes made elsewhere, never while a change of ours is waiting to be saved.
-  useEffect(() => { if (pending.current === null) setPillScale(settings.pillScale); }, [settings.pillScale]);
+  useEffect(() => { if (pending.current === null) setValue(saved); }, [saved]);
 
-  const save = () => {
+  const flush = useCallback(() => {
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
     saveTimer.current = null;
     const v = pending.current;
     pending.current = null;
-    if (v !== null) void updateRef.current({ pillScale: v });
-  };
-
-  // Leaving the page: keep what was set and take the preview pill away.
-  useEffect(() => () => {
-    grab.current?.abort();
-    save();
-    void safeVoid(() => api.pillPreview(0));
+    if (v !== null) storeRef.current(v);
   }, []);
 
-  const onScale = (v: number) => {
-    setPillScale(v);
+  // Leaving the page: keep what was set.
+  useEffect(() => () => {
+    grab.current?.abort();
+    flush();
+  }, [flush]);
+
+  const onChange = (v: number) => {
+    setValue(v);
     pending.current = v;
-    void safeVoid(() => api.pillPreview(held.current ? WHILE_HELD_MS : AFTER_KEY_MS, v));
+    previewRef.current(held.current ? WHILE_HELD_MS : AFTER_KEY_MS, v);
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
-    saveTimer.current = window.setTimeout(save, 150);
+    saveTimer.current = window.setTimeout(flush, 150);
   };
 
   const onGrab = () => {
     held.current = true;
-    void safeVoid(() => api.pillPreview(WHILE_HELD_MS, pillScale));
+    previewRef.current(WHILE_HELD_MS, valueRef.current);
     // Whichever comes first ends the hold; both listeners go away together.
     grab.current?.abort();
     const done = new AbortController();
@@ -89,10 +103,50 @@ export default function PillSection() {
     const release = () => {
       done.abort();
       held.current = false;
-      void safeVoid(() => api.pillPreview(AFTER_RELEASE_MS));
+      previewRef.current(AFTER_RELEASE_MS);
     };
     window.addEventListener("pointerup", release, { signal: done.signal });
     window.addEventListener("pointercancel", release, { signal: done.signal });
+  };
+
+  /** Drops a change that still waits to be saved (Reset). */
+  const discard = () => {
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    pending.current = null;
+  };
+
+  return { value, onChange, onGrab, discard };
+}
+
+export default function PillSection() {
+  const { settings, update } = useStore();
+  const updateRef = useRef(update);
+  updateRef.current = update;
+  const { cards, dpr } = useStyleCards();
+  const current = cards.some((c) => c.id === settings.pillStyle) ? settings.pillStyle : "halftone";
+
+  // ---- size and position: live preview while dragging, saved shortly after the last change
+  const size = useLiveSlider(
+    settings.pillScale,
+    (v) => void updateRef.current({ pillScale: v }),
+    (holdMs, v) => void safeVoid(() => api.pillPreview(holdMs, v)),
+  );
+  const pillScale = size.value;
+  const range = useOffsetRange();
+  const position = useLiveSlider(
+    sliderOffset(settings.pillOffset, settings.pillScale, range),
+    (v) => void updateRef.current({ pillOffset: v }),
+    (holdMs, v) => void safeVoid(() => api.pillPreview(holdMs, undefined, undefined, v)),
+  );
+
+  // Leaving the page takes the preview pill away (the sliders saved their values just before).
+  useEffect(() => () => { void safeVoid(() => api.pillPreview(0)); }, []);
+
+  const resetPosition = async () => {
+    position.discard();
+    await updateRef.current({ pillOffset: null });
+    void safeVoid(() => api.pillPreview(AFTER_PICK_MS));
   };
 
   // ---- style cards
@@ -167,7 +221,7 @@ export default function PillSection() {
         </div>
       </div>
 
-      <Group label="Size">
+      <Group label="Size and position">
         <Row label="Pill size" sub="Drag to see the pill at the bottom of your screen.">
           <div className="set-slider">
             <input
@@ -178,10 +232,32 @@ export default function PillSection() {
               step={5}
               value={pillScale}
               aria-label="Pill size in percent"
-              onPointerDown={onGrab}
-              onChange={(e) => onScale(Number(e.target.value))}
+              onPointerDown={size.onGrab}
+              onChange={(e) => size.onChange(Number(e.target.value))}
             />
             <span className="set-slider-value">{pillScale}%</span>
+          </div>
+        </Row>
+        <Row
+          label="Position"
+          sub="Height above the taskbar. Drag to see it move."
+          extra={settings.pillOffset !== null && (
+            <Button variant="ghost" size="sm" className="set-row-reset" onClick={() => void resetPosition()}>Reset</Button>
+          )}
+        >
+          <div className="set-slider">
+            <input
+              type="range"
+              className="set-range"
+              min={range.min}
+              max={range.max}
+              step={1}
+              value={position.value}
+              aria-label="Pill height above the taskbar in pixels"
+              onPointerDown={position.onGrab}
+              onChange={(e) => position.onChange(Number(e.target.value))}
+            />
+            <span className="set-slider-value">{position.value} px</span>
           </div>
         </Row>
       </Group>

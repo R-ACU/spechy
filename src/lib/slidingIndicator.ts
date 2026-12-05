@@ -5,17 +5,20 @@ import { useLayoutEffect, useRef, type RefObject } from "react";
  *
  * `indicator` is an absolutely positioned element inside `container`, and `container` is its
  * offset parent (position: relative). The indicator takes the position and size of the element
- * matching `selector`. Only a change of `selection` glides: the first placement and every resize
- * of the selected item (sidebar collapsing, window size) jump, so nothing trails behind a layout
- * change. Runs before paint, so the highlight never shows up late or in the wrong place.
+ * matching `selector`. Only a change of `selection` glides: the first placement, every resize
+ * of the selected item (sidebar collapsing, window size) and every change of `layout` (entries
+ * added or removed, so the selected one moved) jump, so nothing trails behind a layout change.
+ * Runs before paint, so the highlight never shows up late or in the wrong place.
  */
 export function useSlidingIndicator(
   container: RefObject<HTMLElement | null>,
   indicator: RefObject<HTMLElement | null>,
   selector: string,
   selection: unknown,
+  layout?: unknown,
 ) {
   const placed = useRef(false);
+  const lastSelection = useRef<unknown>(undefined);
 
   useLayoutEffect(() => {
     const box = container.current;
@@ -43,7 +46,9 @@ export function useSlidingIndicator(
       }
     };
 
-    place(placed.current);
+    const moved = selection !== lastSelection.current;
+    lastSelection.current = selection;
+    place(placed.current && moved);
     placed.current = !!target;
     if (!target) return;
 
@@ -58,5 +63,5 @@ export function useSlidingIndicator(
     });
     observer.observe(target);
     return () => observer.disconnect();
-  }, [container, indicator, selector, selection]);
+  }, [container, indicator, selector, selection, layout]);
 }

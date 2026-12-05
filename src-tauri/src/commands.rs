@@ -61,10 +61,11 @@ pub async fn pill_styles(dpr: f32) -> Result<Vec<PillStyleCard>, String> {
     .map_err(|e| e.to_string())
 }
 
-/// Shows the real pill for `hold_ms` (0 ends it now) with an unsaved size and style:
-/// the size slider and the style cards. Ignored while a dictation runs.
+/// Shows the real pill for `hold_ms` (0 ends it now) with an unsaved size, style or
+/// position (DIP above the work area bottom): the size and position sliders and the style
+/// cards. Ignored while a dictation runs.
 #[tauri::command]
-pub fn pill_preview(hold_ms: u64, scale: Option<u32>, style: Option<String>) {
+pub fn pill_preview(hold_ms: u64, scale: Option<u32>, style: Option<String>, offset: Option<u32>) {
     if hold_ms == 0 {
         crate::pill::preview_end();
         return;
@@ -78,7 +79,29 @@ pub fn pill_preview(hold_ms: u64, scale: Option<u32>, style: Option<String>) {
     if let Some(style) = style {
         crate::pill::set_style(crate::pill::PillStyle::from_id(&style));
     }
+    if let Some(offset) = offset {
+        crate::pill::set_offset(Some(offset));
+    }
     crate::pill::preview_show(hold_ms.min(30_000));
+}
+
+/// Range of the position slider in DIP for the primary monitor: from just above the taskbar
+/// to the middle of the work area.
+#[tauri::command]
+pub fn pill_offset_range(app: tauri::AppHandle) -> PillOffsetRange {
+    let height = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.work_area().size.height as f64 / m.scale_factor().max(0.5))
+        .unwrap_or(720.0);
+    PillOffsetRange { min: crate::pill::MIN_OFFSET_DIP, max: crate::pill::max_offset_dip(height) }
+}
+
+#[derive(serde::Serialize)]
+pub struct PillOffsetRange {
+    pub min: u32,
+    pub max: u32,
 }
 
 #[tauri::command]
@@ -89,6 +112,7 @@ pub fn set_settings(app: tauri::AppHandle, settings: Settings) -> Result<Setting
         ("Command", &settings.hotkeys.command),
         ("Prompt forge", &settings.hotkeys.prompt),
         ("Paste last dictation", &settings.hotkeys.paste_last),
+        ("Scratchpad", &settings.hotkeys.scratchpad),
     ] {
         crate::hotkey::parse_chord(chord)
             .map_err(|e| format!("{label} shortcut is not valid: {e}"))?;
@@ -97,7 +121,13 @@ pub fn set_settings(app: tauri::AppHandle, settings: Settings) -> Result<Setting
     if !paste.iter().any(|key| !matches!(*key, 0x10 | 0x11 | 0x12 | 0x5B)) {
         return Err("Paste last dictation needs a letter, number or function key.".into());
     }
-    for chord in [&settings.hotkeys.push_to_talk, &settings.hotkeys.hands_free, &settings.hotkeys.command, &settings.hotkeys.prompt] {
+    for chord in [
+        &settings.hotkeys.push_to_talk,
+        &settings.hotkeys.hands_free,
+        &settings.hotkeys.command,
+        &settings.hotkeys.prompt,
+        &settings.hotkeys.scratchpad,
+    ] {
         let other = crate::hotkey::parse_chord(chord)?;
         if other.iter().all(|key| paste.contains(key)) || paste.iter().all(|key| other.contains(key)) {
             return Err("Paste last dictation must not overlap another shortcut.".into());
@@ -106,6 +136,13 @@ pub fn set_settings(app: tauri::AppHandle, settings: Settings) -> Result<Setting
     // The backend counts the clipboard hint itself; a page with an older copy must not reset it.
     let mut settings = settings;
     settings.clipboard_hint_count = settings.clipboard_hint_count.max(crate::settings::current().clipboard_hint_count);
+    // The close hint's counters belong to the backend (close_hint.rs): an older copy in the page
+    // must never bring a used-up or ended hint back.
+    settings.close_hint = crate::settings::current().close_hint;
+    // Same for the star line after an update (star_ask.rs).
+    let current = crate::settings::current();
+    settings.star_ask = current.star_ask;
+    settings.last_run_version = current.last_run_version;
     let stored = crate::settings::set(settings)?;
     let _ = app.emit(EV_SETTINGS_CHANGED, &stored);
     Ok(stored)
@@ -192,6 +229,13 @@ pub fn stop_mic_test() {
 }
 
 // ---------- Managed whisper.cpp server ----------
+
+/// Providers of the fallback chain that are paused (rate limit, quota) and whether
+/// the on-demand local server runs.
+#[tauri::command]
+pub fn chain_status() -> crate::chain::ChainStatus {
+    crate::chain::status()
+}
 
 /// Whether the local server is unpacked and running, plus its log tail.
 #[tauri::command]
@@ -517,9 +561,12 @@ pub fn get_scratchpad() -> Result<String, String> {
     crate::db::get_scratchpad()
 }
 
+/// Saves what the Scratchpad page shows. `base` is the text the page last got from the
+/// backend: a dictation that arrived since then stays at the end instead of being
+/// overwritten. Returns what was stored (the page shows that).
 #[tauri::command]
-pub fn set_scratchpad(text: String) -> Result<(), String> {
-    crate::db::set_scratchpad(&text)
+pub fn set_scratchpad(text: String, base: Option<String>) -> Result<String, String> {
+    crate::db::set_scratchpad(&text, base.as_deref())
 }
 
 // ---------- Stats and data ----------

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { Code, Hash, Laptop, Palette, Pill, Plug, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { Code, Hash, Laptop, Palette, PanelLeft, Pill, Plug, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import { api } from "../../lib/ipc";
 import { safeCall } from "../../lib/mock";
 import { useSlidingIndicator } from "../../lib/slidingIndicator";
@@ -10,16 +10,18 @@ import VibeCoding from "./VibeCoding";
 import DataPrivacy from "./DataPrivacy";
 import Themes from "./Themes";
 import PillSection from "./Pill";
+import SidebarSection from "./Sidebar";
 
 /** Developer tools (Games economy). Dev builds only: the import is dropped from release bundles. */
 const Developer = import.meta.env.DEV ? lazy(() => import("./Developer")) : null;
 
-type SectionId = "general" | "themes" | "pill" | "system" | "providers" | "vibe" | "data" | "developer";
+type SectionId = "general" | "themes" | "pill" | "sidebar" | "system" | "providers" | "vibe" | "data" | "developer";
 
 const SECTIONS: { id: SectionId; label: string; icon: React.ReactNode; group: "settings" | "data" | "dev" }[] = [
   { id: "general", label: "General", icon: <SlidersHorizontal size={17} />, group: "settings" },
   { id: "themes", label: "Themes", icon: <Palette size={17} />, group: "settings" },
   { id: "pill", label: "Pill", icon: <Pill size={17} />, group: "settings" },
+  { id: "sidebar", label: "Sidebar", icon: <PanelLeft size={17} />, group: "settings" },
   { id: "system", label: "System", icon: <Laptop size={17} />, group: "settings" },
   { id: "providers", label: "Providers", icon: <Plug size={17} />, group: "settings" },
   { id: "vibe", label: "Vibe coding", icon: <Hash size={17} />, group: "settings" },
@@ -31,6 +33,7 @@ const TITLES: Record<SectionId, string> = {
   general: "General",
   themes: "Themes",
   pill: "Pill",
+  sidebar: "Sidebar",
   system: "System",
   providers: "Providers",
   vibe: "Vibe coding",
@@ -118,6 +121,7 @@ export default function Settings({ open, onClose, initialSection }: { open: bool
             {section === "general" && <General />}
             {section === "themes" && <Themes />}
             {section === "pill" && <PillSection />}
+            {section === "sidebar" && <SidebarSection />}
             {section === "system" && <SystemSection />}
             {section === "providers" && <Providers />}
             {section === "vibe" && <VibeCoding />}

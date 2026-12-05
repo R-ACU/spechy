@@ -1,0 +1,30 @@
+# Spechy transcription Worker: an OpenAI-compatible endpoint in front of Cloudflare Workers AI.
+#
+# Spechy talks to it like to any OpenAI server (Settings > Providers > Cloudflare Worker):
+#   POST /v1/audio/transcriptions   Whisper large v3 turbo
+#   POST /v1/chat/completions       a small chat model for the cleanup step
+#   GET  /v1/models                 what the two routes accept
+# Everything needs "Authorization: Bearer <STT_TOKEN>". Nothing is stored or logged.
+#
+# Deploy: npx wrangler deploy (from THIS folder, wrangler reads .env from the current directory).
+# Secret (set once, never in this file):
+#   npx wrangler secret put STT_TOKEN   (long random string, the same value goes into Spechy)
+
+name = "spechy-stt"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# Workers AI. The free plan includes 10,000 neurons per day (reset 00:00 UTC).
+[ai]
+binding = "AI"
+
+# No request logs: audio and text never leave the handler.
+[observability]
+enabled = false
+
+[vars]
+# Largest accepted audio upload in bytes. Spechy sends 60 s segments of 16 kHz mono WAV (about 1.9 MB).
+MAX_AUDIO_BYTES = "8000000"
+# Chat model when a request names none or a model this Worker does not offer.
+CHAT_MODEL = "@cf/mistralai/mistral-small-3.1-24b-instruct"

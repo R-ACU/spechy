@@ -41,6 +41,14 @@
   --btn-disabled-text: #fff;
   --rec: #e5484d;           /* recording dot, close button hover */
   --warn: #e0a02a;          /* busy dot, auto-learned marker */
+  /* App hints (the close-window hint): always this purple, in every theme, never the theme accent. */
+  --hint-accent: #9f75ff;
+  --hint-accent-rgb: 159 117 255;
+  --on-hint: #0b0b0b;       /* text on the purple button */
+  --hint-soft: #ebe3ff;     /* behind the hint icon */
+  --hint-surface: #f6f2fe;  /* hint card without a field */
+  --hint-edge: rgb(159 117 255 / 0.5);
+  --hint-field: #15111d;    /* hint card condensed out of an ASCII or Halftone field */
   --coin: #f2b640;          /* Spechy coin: flat gold disc (Games only) */
   --coin-rim: #b9781a;      /* coin outer rim */
   --coin-rim-inner: #d4972a;/* coin inner ring */
@@ -106,6 +114,9 @@
   --btn-disabled-text: #7c7871;
   --rec: #e5484d;
   --warn: #e8b44a;
+  --hint-soft: #3a2a5a;
+  --hint-surface: #26212f;
+  --hint-edge: rgb(159 117 255 / 0.32);
   --rarity-common: #b8b8b8;
   --rarity-rare: #6cb4ff;
   --rarity-epic: #c09bff;
@@ -280,6 +291,8 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 .pl-stage { aspect-ratio: 16 / 8; display: flex; align-items: center; justify-content: center; background: var(--pill-stage); }
 .pl-stage img { display: block; max-width: 88%; height: auto; user-select: none; pointer-events: none; }
 .set-slider { display: flex; align-items: center; gap: 12px; }
+/* Reset next to a row label (Settings > Pill > Position): no taller than the label, so the row never jumps. */
+.btn.set-row-reset { height: 24px; padding: 0 8px; margin: -4px 0; }
 .set-slider-value { min-width: 44px; text-align: right; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .dev-keys { display: flex; gap: 6px; } /* Settings > Developer, dev builds only */
 .dev-note { margin: 10px 4px 0; }
@@ -310,6 +323,7 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 .pv-block { padding: 16px 0; border-bottom: 1px solid var(--border-strong); }
 .pv-block:last-child { border-bottom: 0; }
 .pv-choice { display: grid; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); gap: 10px; }
+.pv-choice-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); } /* six transcription tiles: two even rows */
 .pv-tile { display: block; text-align: left; padding: 12px 14px; border-radius: var(--radius); background: var(--surface-3); border: 1px solid transparent; transition: background 120ms var(--ease), border-color 120ms var(--ease); }
 .pv-tile:hover { background: var(--field-bg); }
 .pv-tile.active { border-color: var(--text); background: var(--field-bg); }
@@ -685,6 +699,36 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 .pv-local-sub { font-size: 12.5px; line-height: 1.45; }
 .pv-hint { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 14px; margin: 14px 0 0; border-radius: var(--radius); background: var(--surface-2); font-size: 12.5px; color: var(--text-2); }
 
+/* Provider chain: fallbacks list, per provider section titles, pauses, setup steps */
+.pv-fb-head { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+.pv-fb-add { flex: none; }
+.pv-fb-add .listbox-btn { min-width: 180px; }
+.pv-chain { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.pv-chain-item { display: flex; align-items: center; gap: 10px; padding: 4px 4px 4px 10px; border-radius: var(--radius-sm); background: var(--surface-3); }
+.pv-chain-item .pv-chain-num { background: var(--field-bg); }
+.pv-chain-num { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%; background: var(--surface-3); color: var(--text-2); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.pv-chain-name { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 500; }
+.pv-chain-actions { display: flex; gap: 4px; }
+.pv-chain-actions .icon-btn { width: 28px; height: 28px; border-radius: 6px; }
+.pv-chain-actions .icon-btn:disabled { color: var(--text-3); opacity: 0.45; background: transparent; cursor: default; }
+.pv-pauses { display: flex; flex-direction: column; gap: 6px; padding-top: 14px; }
+.pv-pause { display: flex; align-items: flex-start; gap: 8px; padding: 10px 14px; border-radius: var(--radius); background: var(--surface-2); font-size: 12.5px; line-height: 1.45; color: var(--text-2); }
+.pv-pause svg { flex: none; margin-top: 2px; color: var(--text-3); }
+.pv-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 22px 0 0; font-size: 12px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-2); }
+.pv-head-role { font-size: 11px; font-weight: 500; letter-spacing: 0.06em; color: var(--text-3); }
+.pv-head + .set-row, .pv-head + .pv-block { padding-top: 10px; }
+.pv-more { margin-top: 8px; }
+.pv-more summary { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; list-style: none; font-size: 12.5px; font-weight: 500; color: var(--text-2); transition: color 120ms var(--ease); }
+.pv-more summary::-webkit-details-marker { display: none; }
+.pv-more summary:hover { color: var(--text); }
+.pv-more-icon { transition: transform 140ms var(--ease); }
+.pv-more[open] .pv-more-icon { transform: rotate(90deg); }
+.pv-steps { margin: 8px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; line-height: 1.5; color: var(--text-2); }
+.pv-code { padding: 1px 5px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.92em; background: var(--surface-3); color: var(--text); white-space: nowrap; }
+.pv-listbox .listbox-btn { min-width: 220px; }
+.pv-port { width: 110px; font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .pv-more-icon { transition: none; } }
+
 /* The library opens on top of the settings panel, so it needs a higher layer. */
 .mlib-backdrop { z-index: 140; }
 .mlib-backdrop .dialog { width: 780px; max-height: calc(100vh - 64px); display: flex; flex-direction: column; }
@@ -767,3 +811,80 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 .mlib-log summary { cursor: pointer; color: var(--text-3); }
 .mlib-log pre { margin: 8px 0 0; padding: 10px 12px; max-height: 160px; overflow: auto; border-radius: var(--radius-sm); background: var(--field-bg); border: 1px solid var(--border); color: var(--text-2); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; user-select: text; }
 .mlib-foot svg { vertical-align: -2px; margin-right: 4px; }
+
+/* Scratchpad (views/Scratchpad.tsx). Prefix scr-: sp- belongs to the Shop. */
+.scr-page { display: flex; flex-direction: column; }
+.scr-head { margin-bottom: 10px; flex: none; }
+.scr-head .btn:disabled { opacity: 0.45; pointer-events: none; }
+.scr-lead { flex: none; margin: 0 0 18px; font-size: 13px; line-height: 1.6; }
+.scr-lead .set-hold { vertical-align: middle; margin-right: 2px; }
+.scr-area {
+  flex: 1; min-height: 240px; width: 100%; padding: 18px 20px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--field-bg);
+  color: var(--text); font: inherit; font-size: 15px; line-height: 1.65; resize: none; outline: none;
+  user-select: text; transition: border-color 120ms var(--ease), box-shadow 120ms var(--ease);
+}
+.scr-area::placeholder { color: var(--text-3); }
+.scr-area:focus { border-color: var(--text-3); box-shadow: 0 0 0 3px var(--ring); }
+.scr-foot { flex: none; padding: 10px 4px 0; font-size: 12.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+/* Settings > Sidebar: the page's own icon in front of its name, and the note above the list. */
+.set-lead { font-size: 13px; margin: -8px 0 18px; }
+.set-row-icon { color: var(--text-2); flex: none; }
+/* Six shortcut fields in two columns, so the dialog fits the smallest window (600 px); should it
+   still be too tall, it scrolls instead of pushing Save off screen. */
+.set-rec-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px; }
+.set-keys-dialog .dialog { max-height: calc(100% - 24px); overflow-y: auto; }
+
+/* Close-window hint (components/CloseHint.tsx): a card under the X in the hint purple. The
+   motion is painted from JS (lib/closeHint.ts), so nothing here animates except hover. */
+.ch-card { position: fixed; z-index: 50; padding: 18px 16px 14px; color: var(--text); }
+.ch-surface { position: absolute; inset: 0; border-radius: 10px; background: var(--hint-field); }
+/* Notch: the top half of a rotated square, its tip centred under the X. */
+.ch-notch { position: absolute; top: -6px; width: 12px; height: 12px; transform: rotate(45deg); border-top-left-radius: 2px; clip-path: polygon(0 0, 100% 0, 100% 14%, 14% 100%, 0 100%); background: var(--hint-field); }
+/* Themes without a field: a quiet card with a fine purple edge. */
+.ch-plain .ch-surface { background: var(--hint-surface); box-shadow: inset 0 0 0 1px var(--hint-edge); }
+.ch-plain .ch-notch { background: var(--hint-surface); border-top: 1px solid var(--hint-edge); border-left: 1px solid var(--hint-edge); }
+.ch-row { position: relative; display: flex; align-items: center; gap: 12px; }
+.ch-chip { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; background: var(--hint-soft); color: var(--hint-accent); flex: none; }
+.ch-kick { font-size: 12.5px; color: var(--text-2); line-height: 1.3; }
+.ch-num { display: flex; align-items: baseline; gap: 6px; margin-top: 1px; }
+.ch-big { font-size: 26px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.1; color: var(--hint-accent); font-variant-numeric: tabular-nums; }
+.ch-count { display: inline-grid; justify-items: end; }
+.ch-count > * { grid-area: 1 / 1; }
+.ch-count-size { visibility: hidden; }
+.ch-unit { font-size: 14px; font-weight: 500; color: var(--text-2); }
+.ch-acts { position: relative; display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.ch-btn { height: 30px; padding: 0 12px; border-radius: 8px; font-size: 13px; font-weight: 500; display: inline-flex; align-items: center; transition: background 120ms var(--ease), color 120ms var(--ease), transform 120ms var(--ease); }
+.ch-btn:active { transform: scale(0.97); }
+.ch-quiet { color: var(--text-2); }
+.ch-quiet:hover { background: color-mix(in srgb, var(--text) 7%, transparent); color: var(--text); }
+.ch-hero { background: var(--hint-accent); color: var(--on-hint); font-weight: 600; }
+.ch-hero:hover { background: color-mix(in srgb, var(--hint-accent) 86%, var(--on-solid)); }
+@media (prefers-reduced-motion: reduce) { .ch-btn { transition: none; } }
+
+/* GitHub star line on Home after an update (components/StarLine.tsx). Takes 22 px from the
+   page head's 40 px margin, so the greeting keeps 18 px above it. Motion is painted from JS. */
+.sl-wrap { position: relative; height: 52px; margin: -22px 0 26px; }
+/* ASCII and Halftone: the line's own glyphs (sweep, underline), drawn in the document so they
+   scroll with the line; StarLine.tsx sets size and offset. Never on the fixed global field. */
+.sl-glyphs { position: absolute; left: 0; top: 0; pointer-events: none; }
+.sl-strip { position: relative; display: flex; align-items: center; gap: 12px; height: 52px; max-width: 760px; padding: 0 8px 0 11px; }
+.sl-strip > :not(.sl-surface):not(.sl-bar) { position: relative; }
+.sl-surface { position: absolute; inset: 0; border-radius: 12px; background: var(--hint-field); }
+.sl-plain .sl-surface { background: var(--hint-surface); }
+.sl-gh { position: relative; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; background: var(--hint-soft); color: var(--text); flex: none; }
+.sl-badge { position: absolute; right: -4px; bottom: -4px; width: 14px; height: 14px; border-radius: 50%; display: grid; place-items: center; background: var(--hint-accent); color: var(--on-hint); box-shadow: 0 0 0 2px var(--hint-field); }
+.sl-plain .sl-badge { box-shadow: 0 0 0 2px var(--hint-surface); }
+.sl-text { flex: 1; min-width: 0; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sl-text span { color: var(--text-2); }
+.sl-acts { display: flex; gap: 8px; flex: none; }
+.sl-acts .ch-btn { justify-content: center; gap: 7px; white-space: nowrap; }
+.ch-hero.sl-hero { padding: 0 12px 0 10px; }
+.sl-ext { display: inline-flex; opacity: 0.7; margin-left: -2px; }
+/* Themes without a field: a thin purple bar fills under the line instead of the glyph sweep. */
+.sl-bar { position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; border-radius: 2px; background: var(--hint-accent); transform-origin: left; transform: scaleX(0); }
+/* Help > About: the permanent, quiet link. */
+.help-actions-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.btn.help-star { padding: 0 12px; }
+.btn.help-star:hover { background: color-mix(in srgb, var(--surface-3) 70%, transparent); }

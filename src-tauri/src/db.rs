@@ -31,6 +31,7 @@ fn mode_to_str(mode: DictationMode) -> &'static str {
         DictationMode::HandsFree => "hands-free",
         DictationMode::Command => "command",
         DictationMode::Prompt => "prompt",
+        DictationMode::Scratchpad => "scratchpad",
     }
 }
 
@@ -39,6 +40,7 @@ fn mode_from_str(s: &str) -> DictationMode {
         "hands-free" => DictationMode::HandsFree,
         "command" => DictationMode::Command,
         "prompt" => DictationMode::Prompt,
+        "scratchpad" => DictationMode::Scratchpad,
         _ => DictationMode::PushToTalk,
     }
 }
@@ -549,16 +551,12 @@ pub fn get_transform(id: &str) -> Result<Transform, String> {
 
 // ---------- Scratchpad ----------
 
-pub fn get_scratchpad() -> Result<String, String> {
-    let c = conn()?;
-    let value: Option<String> = c
-        .query_row("SELECT value FROM scratchpad WHERE key = 'text'", [], |r| r.get(0))
-        .ok();
-    Ok(value.unwrap_or_default())
+fn read_scratchpad(c: &Connection) -> String {
+    c.query_row("SELECT value FROM scratchpad WHERE key = 'text'", [], |r| r.get::<_, String>(0))
+        .unwrap_or_default()
 }
 
-pub fn set_scratchpad(text: &str) -> Result<(), String> {
-    let c = conn()?;
+fn write_scratchpad(c: &Connection, text: &str) -> Result<(), String> {
     c.execute(
         "INSERT INTO scratchpad (key, value) VALUES ('text', ?1)
          ON CONFLICT(key) DO UPDATE SET value = ?1",
@@ -566,6 +564,62 @@ pub fn set_scratchpad(text: &str) -> Result<(), String> {
     )
     .map_err(|e| format!("Could not save the scratchpad: {e}"))?;
     Ok(())
+}
+
+pub fn get_scratchpad() -> Result<String, String> {
+    Ok(read_scratchpad(&*conn()?))
+}
+
+/// `text` as a new paragraph at the end of `existing`: one blank line between them, no
+/// leading blank line when the scratchpad is empty, trailing space of `existing` dropped.
+pub fn append_paragraph(existing: &str, text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        existing.to_string()
+    } else if existing.trim().is_empty() {
+        text.to_string()
+    } else {
+        format!("{}\n\n{}", existing.trim_end(), text)
+    }
+}
+
+/// What the Scratchpad page's save stores. `base` is the text the page last got from the
+/// database. A dictation appended since then sits after `base` in `stored`: it is kept at
+/// the end of the page's text instead of being overwritten. Anything else, the page wins.
+fn merge_page_edit(stored: &str, text: &str, base: Option<&str>) -> String {
+    let Some(base) = base else { return text.to_string() };
+    if stored == base {
+        return text.to_string();
+    }
+    let head = base.trim_end();
+    match stored.strip_prefix(head) {
+        Some(added) if (head.is_empty() || added.starts_with("\n\n")) && !added.trim().is_empty() => {
+            append_paragraph(text, added)
+        }
+        _ => text.to_string(),
+    }
+}
+
+fn append_scratchpad_with(c: &Connection, text: &str) -> Result<String, String> {
+    let all = append_paragraph(&read_scratchpad(c), text);
+    write_scratchpad(c, &all)?;
+    Ok(all)
+}
+
+fn set_scratchpad_with(c: &Connection, text: &str, base: Option<&str>) -> Result<String, String> {
+    let merged = merge_page_edit(&read_scratchpad(c), text, base);
+    write_scratchpad(c, &merged)?;
+    Ok(merged)
+}
+
+/// A scratchpad dictation: appended as a new paragraph under one lock, returns the whole text.
+pub fn append_scratchpad(text: &str) -> Result<String, String> {
+    append_scratchpad_with(&*conn()?, text)
+}
+
+/// The Scratchpad page saves what it shows (see `merge_page_edit`); returns what was stored.
+pub fn set_scratchpad(text: &str, base: Option<&str>) -> Result<String, String> {
+    set_scratchpad_with(&*conn()?, text, base)
 }
 
 // ---------- Stats ----------
@@ -799,6 +853,7 @@ pub fn export_json() -> Result<String, String> {
     settings.providers.openrouter_api_key.clear();
     settings.providers.custom_stt_api_key.clear();
     settings.providers.custom_polish_api_key.clear();
+    settings.providers.cloudflare_api_key.clear();
     let value = serde_json::json!({
         "exportedAt": now_ms(),
         "settings": settings,
@@ -857,6 +912,50 @@ mod tests {
             add_suggestion_with(&c, &format!("w{i}"), &format!("word{i}")).unwrap();
         }
         assert_eq!(list_suggestions_with(&c).unwrap().len(), MAX_SUGGESTIONS as usize);
+    }
+
+    #[test]
+    fn scratchpad_dictations_become_paragraphs_at_the_end() {
+        assert_eq!(append_paragraph("", "  First note. "), "First note.", "no leading blank line");
+        assert_eq!(append_paragraph(" \n\n ", "First note."), "First note.", "a blank pad counts as empty");
+        assert_eq!(append_paragraph("First note.", "Second."), "First note.\n\nSecond.");
+        assert_eq!(append_paragraph("First note.\n\n\n", "Second."), "First note.\n\nSecond.", "one blank line, not more");
+        assert_eq!(append_paragraph("Line one\nline two", "Next"), "Line one\nline two\n\nNext", "inner breaks stay");
+        assert_eq!(append_paragraph("Kept as typed  ", ""), "Kept as typed  ", "nothing to add, nothing changes");
+
+        let c = memory_db();
+        assert_eq!(append_scratchpad_with(&c, "Buy milk.").unwrap(), "Buy milk.");
+        assert_eq!(append_scratchpad_with(&c, "Call Finn at ten.").unwrap(), "Buy milk.\n\nCall Finn at ten.");
+        assert_eq!(read_scratchpad(&c), "Buy milk.\n\nCall Finn at ten.");
+    }
+
+    #[test]
+    fn a_page_save_never_overwrites_a_dictation_that_arrived_meanwhile() {
+        let c = memory_db();
+        // The page loaded "Notes", the user typed, a dictation landed before the save.
+        write_scratchpad(&c, "Notes").unwrap();
+        append_scratchpad_with(&c, "Dictated.").unwrap();
+        let stored = set_scratchpad_with(&c, "Notes and typing", Some("Notes")).unwrap();
+        assert_eq!(stored, "Notes and typing\n\nDictated.");
+        assert_eq!(read_scratchpad(&c), stored);
+        // Nothing arrived: the page's text is stored as it is, also a cleared pad.
+        assert_eq!(set_scratchpad_with(&c, "", Some(&stored)).unwrap(), "");
+        // An empty pad that got a dictation, then the first typing.
+        append_scratchpad_with(&c, "Dictated first.").unwrap();
+        assert_eq!(set_scratchpad_with(&c, "Typed", Some("")).unwrap(), "Typed\n\nDictated first.");
+        // Without a base (older callers) and with a base that no longer matches, the page wins.
+        assert_eq!(set_scratchpad_with(&c, "Plain", None).unwrap(), "Plain");
+        assert_eq!(merge_page_edit("Something else", "Page", Some("Notes")), "Page");
+        assert_eq!(merge_page_edit("Notesy", "Page", Some("Notes")), "Page", "only a new paragraph counts");
+        assert_eq!(merge_page_edit("Notes\n\n", "Page", Some("Notes")), "Page", "only whitespace came in");
+    }
+
+    #[test]
+    fn scratchpad_dictations_keep_their_mode_in_the_history() {
+        assert_eq!(mode_from_str(mode_to_str(DictationMode::Scratchpad)), DictationMode::Scratchpad);
+        for mode in [DictationMode::PushToTalk, DictationMode::HandsFree, DictationMode::Command, DictationMode::Prompt] {
+            assert_eq!(mode_from_str(mode_to_str(mode)), mode);
+        }
     }
 
     #[test]

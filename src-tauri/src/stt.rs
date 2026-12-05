@@ -7,12 +7,16 @@ use std::sync::Mutex;
 
 use base64::Engine;
 
+use crate::chain::{Failure, Link, Stage};
 use crate::model::{ModelInfo, Providers};
 
 /// Base urls up to and including the version segment; every call appends its path.
 pub const GROQ_BASE: &str = "https://api.groq.com/openai/v1";
 pub const OPENROUTER_BASE: &str = "https://openrouter.ai/api/v1";
 const TIMEOUT_SECS: u64 = 25;
+/// The local server runs on this PC's CPU or GPU: a 60 s segment can take a while
+/// on a CPU build, and a timeout there would only hand the audio to the next step.
+const LOCAL_TIMEOUT_SECS: u64 = 120;
 /// How long a fetched model list stays valid.
 const MODEL_CACHE_MS: i64 = 10 * 60 * 1000;
 
@@ -32,8 +36,12 @@ pub struct SttRequest<'a> {
 }
 
 fn agent() -> ureq::Agent {
+    agent_with(TIMEOUT_SECS)
+}
+
+fn agent_with(secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(TIMEOUT_SECS))
+        .timeout(std::time::Duration::from_secs(secs))
         .build()
 }
 
@@ -201,7 +209,15 @@ fn pick_provider(p: &Providers) -> Result<&'static str, String> {
                 Ok("custom")
             }
         }
-        // "auto" never reaches for a custom server: that stays a deliberate choice.
+        "cloudflare" => cloudflare_ready(p).map(|_| "cloudflare"),
+        "local" => {
+            if crate::local_server::chain_available() {
+                Ok("local")
+            } else {
+                Err("The local whisper.cpp server or a local model is not installed yet. Open the local model library in Settings.".into())
+            }
+        }
+        // "auto" never reaches for a custom, Cloudflare or local server: that stays a deliberate choice.
         _ => {
             if groq {
                 Ok("groq")
@@ -212,6 +228,71 @@ fn pick_provider(p: &Providers) -> Result<&'static str, String> {
             }
         }
     }
+}
+
+/// Is the Cloudflare Worker set up (address and token)?
+pub fn cloudflare_ready(p: &Providers) -> Result<(), String> {
+    if p.cloudflare_base_url.trim().is_empty() {
+        Err("No address is set for your Cloudflare Worker. Add one in Settings.".into())
+    } else if p.cloudflare_api_key.trim().is_empty() {
+        Err("No token is set for your Cloudflare Worker. Add one in Settings.".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Does this provider have what it needs (key, address, model)?
+fn ready(p: &Providers, provider: &str) -> Result<&'static str, String> {
+    let mut only = p.clone();
+    only.stt_provider = provider.to_string();
+    pick_provider(&only)
+}
+
+/// What a request is for: the dictation itself, the live transcript while recording,
+/// or the second try of a transcript in the wrong language. The last two stay
+/// frugal: they never start the local server, and the retry asks one provider only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Purpose {
+    Dictation,
+    Live,
+    Retry,
+}
+
+/// The transcription chain: the main provider, then the configured fallbacks that
+/// are set up. Without fallbacks Groq still hands a rate-limited request to
+/// OpenRouter as it always did.
+fn stt_links(p: &Providers, purpose: Purpose, local_running: bool) -> Result<Vec<Link>, String> {
+    let mut links: Vec<Link> = Vec::new();
+    let mut first_error: Option<String> = None;
+    let fallbacks: Vec<&'static str> = p.stt_fallbacks.iter().filter_map(|name| crate::chain::provider_id(name)).collect();
+    match pick_provider(p) {
+        Ok(primary) => links.push(Link::new(primary)),
+        Err(error) => first_error = Some(error),
+    }
+    for provider in &fallbacks {
+        if links.iter().any(|l| l.provider == *provider) {
+            continue;
+        }
+        match ready(p, provider) {
+            Ok(id) => links.push(Link::new(id)),
+            Err(error) => log::warn!("fallback {provider} is not set up: {error}"),
+        }
+    }
+    if fallbacks.is_empty() && links.first().map(|l| l.provider) == Some("groq") && !p.openrouter_api_key.trim().is_empty() {
+        links.push(Link { provider: "openrouter", only_on_limit: true });
+    }
+    if purpose != Purpose::Dictation && !local_running {
+        // The live preview and the retry are extras: never wait for a cold start.
+        links.retain(|l| l.provider != "local");
+    }
+    if purpose == Purpose::Retry {
+        links.retain(|l| crate::chain::blocked_until(Stage::Stt, l.provider).is_none());
+        links.truncate(1);
+    }
+    if links.is_empty() {
+        return Err(first_error.unwrap_or_else(|| "No transcription provider is set up. Add one in Settings.".into()));
+    }
+    Ok(links)
 }
 
 pub fn transcribe(providers: &Providers, req: SttRequest) -> Result<String, String> {
@@ -228,7 +309,8 @@ pub fn transcribe_with_context(
     req: SttRequest,
     context: Option<&str>,
 ) -> Result<String, String> {
-    let text = transcribe_once(providers, &req, context)?;
+    let purpose = if req.partial { Purpose::Live } else { Purpose::Dictation };
+    let text = transcribe_once(providers, &req, context, purpose)?;
     if req.partial {
         return Ok(text);
     }
@@ -238,8 +320,9 @@ pub fn transcribe_with_context(
     }
     // Groq answered short, mumbled German with Icelandic about once in 160
     // dictations although `language=de` was sent ("Öfni mér þín link." for
-    // "Öffne mir den Link"). One more try without prompt and context, on Groq
-    // with the full large-v3 model, and the cleaner answer wins.
+    // "Öffne mir den Link"). One more try without prompt and context at the first
+    // provider of the chain that is not paused (on Groq with the full large-v3
+    // model), and the cleaner answer wins.
     let mut retry_providers = providers.clone();
     if retry_providers.groq_model.trim() != GROQ_RETRY_MODEL {
         retry_providers.groq_model = GROQ_RETRY_MODEL.to_string();
@@ -250,7 +333,7 @@ pub fn transcribe_with_context(
         providers.stt_provider
     );
     let retry_req = SttRequest { wav: req.wav, language: req.language, vocabulary: &[], short_vocabulary: &[], partial: false };
-    match transcribe_once(&retry_providers, &retry_req, None) {
+    match transcribe_once(&retry_providers, &retry_req, None, Purpose::Retry) {
         Ok(retry) => {
             let left = foreign_letters(&retry);
             if left < foreign && !retry.trim().is_empty() {
@@ -286,46 +369,57 @@ pub fn foreign_letters(text: &str) -> usize {
         .count()
 }
 
-/// One transcription without the wrong-language check.
-fn transcribe_once(providers: &Providers, req: &SttRequest, context: Option<&str>) -> Result<String, String> {
+/// One transcription without the wrong-language check, through the chain.
+fn transcribe_once(providers: &Providers, req: &SttRequest, context: Option<&str>, purpose: Purpose) -> Result<String, String> {
     if req.wav.len() < 1024 {
         return Ok(String::new());
     }
     let context = context.map(str::trim).filter(|c| !c.is_empty());
+    let local_running = crate::local_server::running_port().is_some();
+    let links = stt_links(providers, purpose, local_running)?;
     // No level normalization here: an A/B test with speech at -24 dB gave the
     // exact same Groq transcripts with and without an 8x lift.
-    match pick_provider(providers)? {
-        "groq" => match transcribe_openai_compatible(
-            GROQ_BASE,
-            &providers.groq_api_key,
-            &providers.groq_model,
+    crate::chain::run(Stage::Stt, &links, |provider| transcribe_with(providers, provider, req, context))
+}
+
+/// One attempt at one provider.
+fn transcribe_with(p: &Providers, provider: &str, req: &SttRequest, context: Option<&str>) -> Result<String, Failure> {
+    #[cfg(test)]
+    if let Some(answer) = tests::fake_answer(provider) {
+        return answer;
+    }
+    match provider {
+        "groq" => transcribe_openai_compatible(GROQ_BASE, &p.groq_api_key, &p.groq_model, req, context, "Groq", "groq"),
+        "cloudflare" => transcribe_openai_compatible(
+            &p.cloudflare_base_url,
+            &p.cloudflare_api_key,
+            &p.cloudflare_stt_model,
             req,
             context,
-            "Groq",
-        ) {
-            // Groq's free tier allows about 20 requests per minute. When it pushes back,
-            // fall back to OpenRouter for this request instead of losing the dictation.
-            Err(message) if message.contains("rate limited") && !providers.openrouter_api_key.trim().is_empty() => {
-                log::warn!("groq rate limited, falling back to openrouter for this request");
-                transcribe_openrouter(providers, req, context)
-            }
-            other => other,
-        },
+            "Cloudflare",
+            "cloudflare",
+        ),
+        "local" => {
+            let (base, _in_use) =
+                crate::local_server::ensure_for_chain(&p.local_stt_model, p.local_stt_port, p.local_idle_minutes, !req.partial)?;
+            transcribe_whisper_cpp(&base, req, context, LOCAL_TIMEOUT_SECS)
+        }
         "custom" => {
-            if providers.custom_stt_api == "whisper_cpp" {
-                transcribe_whisper_cpp(&providers.custom_stt_base_url, req, context)
+            if p.custom_stt_api == "whisper_cpp" {
+                transcribe_whisper_cpp(&p.custom_stt_base_url, req, context, LOCAL_TIMEOUT_SECS)
             } else {
                 transcribe_openai_compatible(
-                    &providers.custom_stt_base_url,
-                    &providers.custom_stt_api_key,
-                    &providers.custom_stt_model,
+                    &p.custom_stt_base_url,
+                    &p.custom_stt_api_key,
+                    &p.custom_stt_model,
                     req,
                     context,
                     "Your server",
+                    "custom",
                 )
             }
         }
-        _ => transcribe_openrouter(providers, req, context),
+        _ => transcribe_openrouter(p, req, context),
     }
 }
 
@@ -362,7 +456,8 @@ fn transcribe_openai_compatible(
     req: &SttRequest,
     context: Option<&str>,
     label: &str,
-) -> Result<String, String> {
+    provider: &str,
+) -> Result<String, Failure> {
     let boundary = format!("----spechy{}", crate::model::now_ms());
     let (prompt, sentence) = prompt_parts(req.language, prompt_vocabulary(req), context);
     let model = model.trim();
@@ -387,8 +482,11 @@ fn transcribe_openai_compatible(
     }
 
     let json: serde_json::Value = match request.send_bytes(&body) {
-        Ok(r) => r.into_json().map_err(|e| format!("{label} sent an unreadable answer: {e}"))?,
-        Err(e) => return Err(map_error(label, e)),
+        Ok(r) => {
+            crate::chain::note_success(Stage::Stt, provider, |name| r.header(name).map(str::to_string));
+            r.into_json().map_err(|e| format!("{label} sent an unreadable answer: {e}"))?
+        }
+        Err(e) => return Err(crate::chain::failure_from(label, e)),
     };
     let text = json.get("text").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
     Ok(strip_prompt_echo(&text, &sentence))
@@ -424,7 +522,7 @@ fn strip_prompt_echo(text: &str, sentence: &str) -> String {
 /// whisper.cpp is not OpenAI compatible: it serves `POST /inference` and answers
 /// with `{"text": ...}`. The model is the one the server was started with, so no
 /// model field is sent.
-fn transcribe_whisper_cpp(base_url: &str, req: &SttRequest, context: Option<&str>) -> Result<String, String> {
+fn transcribe_whisper_cpp(base_url: &str, req: &SttRequest, context: Option<&str>, timeout_secs: u64) -> Result<String, Failure> {
     let label = "Your server";
     let boundary = format!("----spechy{}", crate::model::now_ms());
     let (prompt, sentence) = prompt_parts(req.language, prompt_vocabulary(req), context);
@@ -437,16 +535,21 @@ fn transcribe_whisper_cpp(base_url: &str, req: &SttRequest, context: Option<&str
     }
     let body = multipart_body(&boundary, &fields, req.wav);
 
-    let json: serde_json::Value = match agent()
+    let json: serde_json::Value = match agent_with(timeout_secs)
         .post(&join_url(base_url, "inference"))
         .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
         .send_bytes(&body)
     {
         Ok(r) => r.into_json().map_err(|e| format!("{label} sent an unreadable answer: {e}"))?,
-        Err(e) => return Err(map_error(label, e)),
+        Err(e) => return Err(crate::chain::failure_from(label, e)),
     };
-    let text = json.get("text").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+    let text = join_segments(json.get("text").and_then(|v| v.as_str()).unwrap_or_default());
     Ok(strip_prompt_echo(&text, &sentence))
+}
+
+/// whisper.cpp puts every segment on its own line; a dictation is one running text.
+fn join_segments(text: &str) -> String {
+    text.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 // ---------- OpenRouter ----------
@@ -475,7 +578,7 @@ fn openrouter_instruction(req: &SttRequest, context: Option<&str>) -> String {
     instruction
 }
 
-fn transcribe_openrouter(p: &Providers, req: &SttRequest, context: Option<&str>) -> Result<String, String> {
+fn transcribe_openrouter(p: &Providers, req: &SttRequest, context: Option<&str>) -> Result<String, Failure> {
     let audio = base64::engine::general_purpose::STANDARD.encode(req.wav);
     let instruction = openrouter_instruction(req, context);
 
@@ -500,8 +603,11 @@ fn transcribe_openrouter(p: &Providers, req: &SttRequest, context: Option<&str>)
         .send_json(payload);
 
     let json: serde_json::Value = match response {
-        Ok(r) => r.into_json().map_err(|e| format!("OpenRouter sent an unreadable answer: {e}"))?,
-        Err(e) => return Err(map_error("OpenRouter", e)),
+        Ok(r) => {
+            crate::chain::note_success(Stage::Stt, "openrouter", |name| r.header(name).map(str::to_string));
+            r.into_json().map_err(|e| format!("OpenRouter sent an unreadable answer: {e}"))?
+        }
+        Err(e) => return Err(crate::chain::failure_from("OpenRouter", e)),
     };
     Ok(chat_content(&json).trim().to_string())
 }
@@ -521,34 +627,7 @@ pub fn chat_content(json: &serde_json::Value) -> String {
 
 /// Turn a ureq error into something a person can act on.
 pub fn map_error(provider: &str, err: ureq::Error) -> String {
-    match err {
-        ureq::Error::Status(code, response) => {
-            let detail = response
-                .into_string()
-                .ok()
-                .and_then(|body| {
-                    serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("error")
-                                .and_then(|e| e.get("message"))
-                                .and_then(|m| m.as_str())
-                                .map(|s| s.to_string())
-                        })
-                })
-                .unwrap_or_default();
-            match code {
-                401 | 403 => format!("{provider}: invalid API key"),
-                402 => format!("{provider}: out of credits"),
-                413 => format!("{provider}: the recording is too long"),
-                429 => format!("{provider}: rate limited, try again"),
-                500..=599 => format!("{provider}: the service is having trouble, try again"),
-                _ if !detail.is_empty() => format!("{provider}: {detail}"),
-                _ => format!("{provider}: request failed ({code})"),
-            }
-        }
-        ureq::Error::Transport(t) => format!("{provider}: no connection ({t})"),
-    }
+    crate::chain::failure_from(provider, err).message
 }
 
 /// GET {base_url}/models as JSON. Only OpenRouter gets its extra courtesy headers.
@@ -595,6 +674,13 @@ pub fn test_key(provider: &str, key: &str) -> Result<String, String> {
                 return Err("Enter the server address first".into());
             }
             (base, key.trim().to_string(), "Your server", false)
+        }
+        "cloudflare_stt" | "cloudflare_polish" | "cloudflare" => {
+            let base = crate::settings::current().providers.cloudflare_base_url;
+            if base.trim().is_empty() {
+                return Err("Enter the Worker address first".into());
+            }
+            (base, key.trim().to_string(), "Cloudflare", false)
         }
         other => return Err(format!("Unknown provider: {other}")),
     };
@@ -673,6 +759,8 @@ fn parse_models(json: &serde_json::Value, kind: &str) -> Vec<ModelInfo> {
                     (audio, free)
                 }
                 "groq" => (id.contains("whisper"), false),
+                // Workers AI models of the Spechy Worker run on the free daily allocation.
+                "cloudflare_stt" | "cloudflare_polish" => (id.contains("whisper"), true),
                 // A local server tells us nothing about modalities or price.
                 _ => (false, false),
             };
@@ -701,6 +789,8 @@ pub fn list_models(provider: &str, refresh: bool) -> Result<Vec<ModelInfo>, Stri
         "openrouter" => (OPENROUTER_BASE.to_string(), p.openrouter_api_key, "OpenRouter", "openrouter"),
         "custom_stt" => (p.custom_stt_base_url, p.custom_stt_api_key, "Your server", "custom"),
         "custom_polish" => (p.custom_polish_base_url, p.custom_polish_api_key, "Your server", "custom"),
+        "cloudflare_stt" => (p.cloudflare_base_url, p.cloudflare_api_key, "Cloudflare", "cloudflare_stt"),
+        "cloudflare_polish" => (p.cloudflare_base_url, p.cloudflare_api_key, "Cloudflare", "cloudflare_polish"),
         other => return Err(format!("Unknown provider: {other}")),
     };
     if base.trim().is_empty() {
@@ -710,7 +800,13 @@ pub fn list_models(provider: &str, refresh: bool) -> Result<Vec<ModelInfo>, Stri
         return Err(format!("No {label} API key is set yet"));
     }
     let json = fetch_models_json(&base, &key, label, kind == "openrouter")?;
-    let models = parse_models(&json, kind);
+    let mut models = parse_models(&json, kind);
+    // One Worker lists both kinds; each picker only offers its own.
+    match kind {
+        "cloudflare_stt" => models.retain(|m| m.audio),
+        "cloudflare_polish" => models.retain(|m| !m.audio),
+        _ => {}
+    }
     cache_models(provider, &models);
     Ok(models)
 }
@@ -718,6 +814,153 @@ pub fn list_models(provider: &str, refresh: bool) -> Result<Vec<ModelInfo>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        /// Scripted answers per provider for chain tests; providers without an entry
+        /// are never expected to be asked (a call to them fails the test).
+        static FAKE: RefCell<Option<HashMap<&'static str, Vec<Result<String, Failure>>>>> = const { RefCell::new(None) };
+        static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn fake_answer(provider: &str) -> Option<Result<String, Failure>> {
+        FAKE.with(|fake| {
+            let mut fake = fake.borrow_mut();
+            let map = fake.as_mut()?;
+            CALLS.with(|calls| calls.borrow_mut().push(provider.to_string()));
+            let queue = map.get_mut(provider).unwrap_or_else(|| panic!("{provider} was asked but has no scripted answer"));
+            Some(if queue.len() > 1 { queue.remove(0) } else { queue[0].clone() })
+        })
+    }
+
+    fn script(answers: &[(&'static str, Result<&str, Failure>)]) {
+        let mut map: HashMap<&'static str, Vec<Result<String, Failure>>> = HashMap::new();
+        for (provider, answer) in answers {
+            map.entry(provider).or_default().push(answer.clone().map(str::to_string));
+        }
+        FAKE.with(|fake| *fake.borrow_mut() = Some(map));
+        CALLS.with(|calls| calls.borrow_mut().clear());
+    }
+
+    fn calls() -> Vec<String> {
+        CALLS.with(|calls| calls.borrow().clone())
+    }
+
+    fn limit(secs: u64) -> Failure {
+        Failure { message: "rate limited".into(), limited: true, pause: Some(std::time::Duration::from_secs(secs)), shared_quota: false }
+    }
+
+    /// Cloudflare first, then Groq; no local step, so the test never depends on what
+    /// is installed on this PC.
+    fn chain_providers() -> Providers {
+        let mut p = Providers::default();
+        p.stt_provider = "cloudflare".into();
+        p.cloudflare_base_url = "https://worker.test/v1".into();
+        p.cloudflare_api_key = "token".into();
+        p.groq_api_key = "gsk_test".into();
+        p.stt_fallbacks = vec!["groq".into()];
+        p
+    }
+
+    fn speech() -> Vec<u8> {
+        vec![0u8; 44 + 32_000 * 2]
+    }
+
+    fn dictation<'a>(wav: &'a [u8]) -> SttRequest<'a> {
+        SttRequest { wav, language: Some("de"), vocabulary: &[], short_vocabulary: &[], partial: false }
+    }
+
+    #[test]
+    fn whisper_cpp_segments_become_one_line() {
+        assert_eq!(join_segments(" Erster Satz.\n Zweiter Satz.\n\n"), "Erster Satz. Zweiter Satz.");
+        assert_eq!(join_segments(""), "");
+    }
+
+    #[test]
+    fn a_rate_limited_provider_hands_over_and_stays_skipped() {
+        let _serial = crate::chain::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::chain::clear_blocks();
+        let p = chain_providers();
+        let wav = speech();
+        script(&[("cloudflare", Err(limit(300))), ("groq", Ok("Hallo Welt."))]);
+        assert_eq!(transcribe(&p, dictation(&wav)).unwrap(), "Hallo Welt.");
+        assert_eq!(calls(), ["cloudflare", "groq"]);
+        // Until the reset the next dictation goes straight to Groq.
+        script(&[("groq", Ok("Zweites Diktat."))]);
+        assert_eq!(transcribe(&p, dictation(&wav)).unwrap(), "Zweites Diktat.");
+        assert_eq!(calls(), ["groq"]);
+        crate::chain::clear_blocks();
+    }
+
+    #[test]
+    fn when_every_provider_fails_the_dictation_fails_with_the_last_reason() {
+        let _serial = crate::chain::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::chain::clear_blocks();
+        let p = chain_providers();
+        let wav = speech();
+        script(&[("cloudflare", Err(Failure::plain("Cloudflare: no connection"))), ("groq", Err(limit(60)))]);
+        // The error reaches pipeline::finish, which keeps the audio as a failed dictation.
+        assert_eq!(transcribe(&p, dictation(&wav)).unwrap_err(), "rate limited");
+        assert_eq!(calls(), ["cloudflare", "groq"]);
+        crate::chain::clear_blocks();
+    }
+
+    #[test]
+    fn the_first_provider_answering_means_no_fallback_is_asked() {
+        let _serial = crate::chain::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::chain::clear_blocks();
+        let mut p = chain_providers();
+        p.stt_fallbacks = vec!["local".into(), "groq".into()];
+        let wav = speech();
+        // "local" has no scripted answer: asking it (and starting a server) would panic.
+        script(&[("cloudflare", Ok("Erster Versuch."))]);
+        assert_eq!(transcribe(&p, dictation(&wav)).unwrap(), "Erster Versuch.");
+        assert_eq!(calls(), ["cloudflare"]);
+    }
+
+    #[test]
+    fn the_live_transcript_and_the_retry_never_start_the_local_server() {
+        let mut p = chain_providers();
+        p.stt_fallbacks = vec!["local".into(), "groq".into()];
+        for purpose in [Purpose::Live, Purpose::Retry] {
+            let links = stt_links(&p, purpose, false).unwrap();
+            assert!(links.iter().all(|l| l.provider != "local"), "{purpose:?}");
+        }
+        // The retry asks a single provider.
+        assert_eq!(stt_links(&p, Purpose::Retry, false).unwrap().len(), 1);
+        // A server that already runs may serve the live preview.
+        let local_ready = crate::local_server::chain_available();
+        let live = stt_links(&p, Purpose::Live, true).unwrap();
+        assert_eq!(live.iter().any(|l| l.provider == "local"), local_ready);
+    }
+
+    #[test]
+    fn without_fallbacks_groq_still_hops_to_openrouter_on_a_rate_limit_only() {
+        let mut p = Providers::default();
+        p.stt_provider = "groq".into();
+        p.groq_api_key = "gsk_test".into();
+        p.openrouter_api_key = "sk-or-test".into();
+        let links = stt_links(&p, Purpose::Dictation, false).unwrap();
+        assert_eq!(links, vec![Link::new("groq"), Link { provider: "openrouter", only_on_limit: true }]);
+        // With an explicit chain the old hop is gone.
+        p.stt_fallbacks = vec!["cloudflare".into()];
+        p.cloudflare_base_url = "https://worker.test/v1".into();
+        p.cloudflare_api_key = "token".into();
+        assert_eq!(stt_links(&p, Purpose::Dictation, false).unwrap(), vec![Link::new("groq"), Link::new("cloudflare")]);
+    }
+
+    #[test]
+    fn unconfigured_fallbacks_are_left_out_and_a_missing_main_provider_is_skipped() {
+        let mut p = Providers::default();
+        p.stt_provider = "cloudflare".into(); // no address, no token
+        p.groq_api_key = "gsk_test".into();
+        p.stt_fallbacks = vec!["openrouter".into(), "groq".into(), "nonsense".into()];
+        assert_eq!(stt_links(&p, Purpose::Dictation, false).unwrap(), vec![Link::new("groq")]);
+        p.stt_fallbacks.clear();
+        assert!(stt_links(&p, Purpose::Dictation, false).unwrap_err().contains("Cloudflare Worker"));
+    }
 
     fn words(list: &[&str]) -> Vec<String> {
         list.iter().map(|w| w.to_string()).collect()

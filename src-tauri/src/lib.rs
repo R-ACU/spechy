@@ -4,6 +4,8 @@ mod snake;
 mod vosk;
 pub mod audio;
 pub mod autostart;
+pub mod chain;
+pub mod close_hint;
 pub mod commands;
 pub mod db;
 pub mod ducking;
@@ -24,6 +26,7 @@ pub mod screen_context;
 pub mod polish;
 pub mod settings;
 pub mod sound;
+pub mod star_ask;
 pub mod stt;
 pub mod tray;
 pub mod winutil;
@@ -35,6 +38,8 @@ pub fn run() {
     init_logging();
 
     let settings = settings::load();
+    // An update since the last start asks for a GitHub star on Home (release builds only).
+    let settings = star_ask::apply_startup(settings);
     if let Err(e) = db::init() {
         log::error!("the database could not be opened: {e}");
     }
@@ -55,12 +60,17 @@ pub fn run() {
             commands::get_settings,
             commands::pill_styles,
             commands::pill_preview,
+            commands::pill_offset_range,
             commands::list_dictionary_suggestions,
             commands::accept_dictionary_suggestion,
             commands::dismiss_dictionary_suggestion,
             notice::notice_disable_return,
             notice::notice_close,
             notice::notice_dev_show,
+            close_hint::close_hint_offer,
+            close_hint::close_hint_end,
+            close_hint::close_hint_dev_memory,
+            star_ask::star_ask_answer,
             commands::suspend_hotkeys,
             commands::set_settings,
             commands::list_microphones,
@@ -73,6 +83,7 @@ pub fn run() {
             commands::open_models_dir,
             commands::start_mic_test,
             commands::stop_mic_test,
+            commands::chain_status,
             commands::local_server_status,
             commands::install_local_server,
             commands::start_local_server,

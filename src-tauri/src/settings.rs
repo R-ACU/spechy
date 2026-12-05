@@ -85,17 +85,12 @@ pub fn set(s: Settings) -> Result<Settings, String> {
 
 /// Push the settings into the subsystems that mirror them.
 pub fn apply_side_effects(s: &Settings) {
-    crate::hotkey::update_config(crate::hotkey::HotkeyConfig {
-        push_to_talk: s.hotkeys.push_to_talk.clone(),
-        hands_free: s.hotkeys.hands_free.clone(),
-        command: s.hotkeys.command.clone(),
-        prompt: s.hotkeys.prompt.clone(),
-        paste_last: s.hotkeys.paste_last.clone(),
-    });
+    crate::hotkey::update_config(crate::hotkey::HotkeyConfig::from_settings(&s.hotkeys));
     crate::pill::set_always_visible(s.show_pill_always);
     crate::screen_context::set_enabled(s.use_screen_context);
     crate::pill::set_scale(s.pill_scale);
     crate::pill::set_style(crate::pill::PillStyle::from_id(&s.pill_style));
+    crate::pill::set_offset(s.pill_offset);
     if let Err(e) = crate::autostart::set_enabled(s.launch_at_login) {
         log::warn!("autostart could not be updated: {e}");
     }

@@ -24,12 +24,15 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-/// What the recording is for; command and prompt forge name themselves on the tag.
+/// What the recording is for; command, prompt forge and the scratchpad name themselves on
+/// the tag. The scratchpad also names itself while writing (`Model::process_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillMode {
     Dictate,
     Command,
     Forge,
+    /// The scratchpad chord: the text goes to the scratchpad, not into an app.
+    Scratchpad,
 }
 
 /// What happened to a finished dictation, shown on the tag for a moment.
@@ -47,6 +50,8 @@ pub enum DoneTag {
     /// The user pasted by hand right after a dictation: next time, say the clipboard
     /// phrase. Comes back on its own after the pill is gone (`show_say_hint`).
     SayClipboard,
+    /// The text went to the end of the scratchpad (its own chord).
+    Scratchpad,
 }
 
 impl DoneTag {
@@ -203,8 +208,14 @@ const TYPE_CATCH_UP: f32 = 0.9;
 const HISTORY: usize = 160;
 /// Empty pixels around the shape inside the window.
 const MARGIN: f32 = 2.0;
-/// Distance between the bottom of the pill and the bottom of the work area.
+/// Distance between the bottom of the pill and the bottom of the work area while the
+/// user never moved it (`pillOffset` unset): design units, so it grows with the pill size.
 const BOTTOM_OFFSET: f32 = 48.0;
+/// The position the user set in Settings > Pill (`pillOffset`), in DIP above the bottom
+/// of the work area, independent of the pill size. Lowest: just above the taskbar; the
+/// highest that counts is the middle of the work area (`bottom_gap`).
+pub const MIN_OFFSET_DIP: u32 = 8;
+const MAX_OFFSET_DIP: u32 = 4000;
 /// User size in percent of the base look.
 const DEFAULT_SCALE_PERCENT: u32 = 70;
 const MIN_SCALE_PERCENT: u32 = 40;
@@ -407,8 +418,8 @@ trait Renderer: Sync {
 }
 
 // ------------------------------------------------------------------ preview
-// Settings > Pill shows the real pill while the size slider moves or a style is
-// picked: the recording look with a made-up level, no microphone. It ends on its
+// Settings > Pill shows the real pill while the size or position slider moves or a
+// style is picked: the recording look with a made-up level, no microphone. It ends on its
 // own after `hold`; a short-lived watcher thread exists only while it runs.
 
 static PREVIEW: AtomicBool = AtomicBool::new(false);
@@ -462,6 +473,7 @@ pub fn preview_end() {
         let settings = crate::settings::current();
         set_scale(settings.pill_scale);
         set_style(PillStyle::from_id(&settings.pill_style));
+        set_offset(settings.pill_offset);
         repaint();
     }
 }
@@ -581,6 +593,9 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 /// User size in percent. Every dimension is multiplied by this on top of the
 /// monitor DPI scale, so the pill can be made smaller than the default look.
 static USER_SCALE: AtomicU32 = AtomicU32::new(DEFAULT_SCALE_PERCENT);
+/// User position in DIP (`set_offset`); `OFFSET_UNSET` is the classic place.
+static OFFSET: AtomicU32 = AtomicU32::new(OFFSET_UNSET);
+const OFFSET_UNSET: u32 = u32::MAX;
 
 // Cheap render statistics, reported once per second at debug level.
 static STAT_RENDERS: AtomicU64 = AtomicU64::new(0);
@@ -794,6 +809,42 @@ pub fn set_scale(percent: u32) {
 
 fn user_scale() -> f32 {
     USER_SCALE.load(Ordering::SeqCst) as f32 / 100.0
+}
+
+/// Sets the height of the pill above the bottom of the work area in DIP; `None` keeps
+/// the classic place (48 design units, growing with the pill size). Cheap, any thread.
+pub fn set_offset(offset: Option<u32>) {
+    let packed = offset.map_or(OFFSET_UNSET, |v| v.clamp(MIN_OFFSET_DIP, MAX_OFFSET_DIP));
+    if OFFSET.swap(packed, Ordering::SeqCst) != packed {
+        repaint();
+    }
+}
+
+fn offset() -> Option<u32> {
+    let packed = OFFSET.load(Ordering::SeqCst);
+    (packed != OFFSET_UNSET).then_some(packed)
+}
+
+/// Pixels between the bottom of the work area and the bottom of the resting shape.
+/// `dip` is pixels per DIP (Windows: physical, Linux: logical, so 1), `user` the pill
+/// size, `area_height` the height of the work area and `above_rest` how far the window
+/// reaches above the bottom of the resting shape, both in the same pixels. The gap
+/// never goes past the middle of the work area, and drops further when the window
+/// would otherwise reach above its top (a long live transcript or a three line hint
+/// grows upward on a small screen). Never below the work area.
+fn bottom_gap(offset: Option<u32>, dip: f32, user: f32, area_height: f32, above_rest: f32) -> f32 {
+    let wanted = match offset {
+        Some(v) => v.clamp(MIN_OFFSET_DIP, MAX_OFFSET_DIP) as f32 * dip,
+        None => BOTTOM_OFFSET * dip * user,
+    };
+    let middle = area_height / 2.0;
+    let room = area_height - above_rest;
+    wanted.min(middle).min(room).max(0.0)
+}
+
+/// The highest position the slider offers, in DIP: the middle of a work area this tall.
+pub fn max_offset_dip(area_height_dip: f64) -> u32 {
+    ((area_height_dip / 2.0).floor() as u32).clamp(MIN_OFFSET_DIP, MAX_OFFSET_DIP)
 }
 
 pub fn set_always_visible(always: bool) {
@@ -1165,8 +1216,8 @@ fn fade(pixels: &mut [u8], opacity: f32) {
 // ------------------------------------------------------------------ icons
 // Lucide icons (ISC license) translated into lines and arcs on their 24 unit
 // grid: check, clipboard, clipboard-check, rotate-ccw, clipboard-x, copy,
-// terminal, wand-sparkles, pen-line, circle-alert and mic. Tiny corner arcs
-// (radius about 1) are straight lines; nobody sees them at 13 px.
+// terminal, wand-sparkles, pen-line, circle-alert, mic and sticky-note. Tiny corner
+// arcs (radius about 1) are straight lines; nobody sees them at 13 px.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Glyph {
@@ -1181,6 +1232,8 @@ enum Glyph {
     Pen,
     Alert,
     Mic,
+    /// The scratchpad, same icon as its sidebar entry.
+    StickyNote,
 }
 
 fn icon_segments(glyph: Glyph) -> Vec<Seg> {
@@ -1301,6 +1354,22 @@ fn icon_segments(glyph: Glyph) -> Vec<Seg> {
             Arc(12.0, 12.0, 7.0, 0.0, 180.0 * DEG),
             Line(5.0, 12.0, 5.0, 10.0),
             Line(12.0, 19.0, 12.0, 22.0),
+        ],
+        Glyph::StickyNote => vec![
+            // The sheet clockwise from the top left (M16 3H5 ... V8Z), so it draws in
+            // like a pen: along the top, down the folded corner, round the bottom.
+            Line(5.0, 3.0, 16.0, 3.0),
+            Line(16.0, 3.0, 21.0, 8.0),
+            Line(21.0, 8.0, 21.0, 19.0),
+            Arc(19.0, 19.0, 2.0, 0.0, quarter),
+            Line(19.0, 21.0, 5.0, 21.0),
+            Arc(5.0, 19.0, 2.0, 90.0 * DEG, quarter),
+            Line(3.0, 19.0, 3.0, 5.0),
+            Arc(5.0, 5.0, 2.0, 180.0 * DEG, quarter),
+            // The fold: M15 3v4a2 2 0 0 0 2 2h4, drawn from its end.
+            Line(21.0, 9.0, 17.0, 9.0),
+            Arc(17.0, 7.0, 2.0, 90.0 * DEG, quarter),
+            Line(15.0, 7.0, 15.0, 3.0),
         ],
     }
 }
@@ -1683,6 +1752,10 @@ struct Model {
     /// The wrapped lines of a hint badge (`DoneTag::is_hint`, classic style).
     hint: Vec<String>,
     mode: PillMode,
+    /// The mode of the recording that turned into the current processing: the scratchpad
+    /// keeps naming itself while it writes. A retry starts processing from idle or an
+    /// error and writes as usual.
+    process_mode: PillMode,
     /// The look this model is drawn in (set by the driver every frame).
     style: PillStyle,
     /// Whole-pill styles: 1 while a word or hint holds the pill, the meter folds away.
@@ -1728,6 +1801,7 @@ impl Model {
             done_tag: None,
             hint: Vec::new(),
             mode: PillMode::Dictate,
+            process_mode: PillMode::Dictate,
             style: PillStyle::Halftone,
             fold: Tween::new(0.0),
             whole: words::State::default(),
@@ -1770,6 +1844,9 @@ impl Model {
                 self.live = Live::default();
                 self.text = None;
                 self.whole.start_mode();
+            }
+            if look == Look::Process {
+                self.process_mode = if self.look == Look::Rec { self.mode } else { PillMode::Dictate };
             }
             self.phase_t = 0.0;
             self.look = look;
@@ -1875,7 +1952,12 @@ impl Model {
                 PillMode::Dictate => None,
                 PillMode::Command => spec("command", "COMMAND", None, false),
                 PillMode::Forge => spec("forge", "PROMPT FORGE", None, false),
+                PillMode::Scratchpad => spec("scratchpad", "SCRATCHPAD", None, false),
             },
+            // The scratchpad tag stays while its text is written: same key, no swap.
+            Look::Process if self.process_mode == PillMode::Scratchpad => {
+                spec("scratchpad", "SCRATCHPAD", None, false)
+            }
             Look::Process => spec("writing", "WRITING", None, false),
             Look::Error => {
                 if self.error.as_ref().is_some_and(|(_, retry)| *retry) {
@@ -1896,6 +1978,7 @@ impl Model {
             Some(DoneTag::Copied) => TagSpec::new("copied", "COPIED", Some(Glyph::Clipboard), false),
             Some(DoneTag::NotPasted) => TagSpec::new("not-pasted", &not_pasted_text(), Some(Glyph::Clipboard), false),
             Some(DoneTag::SayClipboard) => TagSpec::new("say-clipboard", &say_hint_text(), Some(Glyph::Clipboard), false),
+            Some(DoneTag::Scratchpad) => TagSpec::new("added", "ADDED", Some(Glyph::Check), false),
             _ => TagSpec::new("pasted", "PASTED", Some(Glyph::Check), false),
         }
     }
@@ -3271,6 +3354,143 @@ mod tests {
         assert_eq!(text(&model), None);
     }
 
+    /// Classic: the scratchpad tag stands while recording and while its text is written,
+    /// the badge says ADDED. A retry (processing from idle) says WRITING as before.
+    #[test]
+    fn classic_names_the_scratchpad_while_recording_and_writing() {
+        let mut raster = FakeRaster::new();
+        let mut driver = Driver::new();
+        driver.style = Some(PillStyle::Classic);
+        let rec = PillState::Recording { level: 0.5, live_text: String::new(), mode: PillMode::Scratchpad };
+        run(&mut driver, &rec, 1.0, &mut raster);
+        assert_eq!(driver.model.tag_key, Some("scratchpad"));
+        assert!(driver.model.w.t >= PILL_WIDTH, "the pill makes room for the tag");
+        run(&mut driver, &PillState::Processing, 0.6, &mut raster);
+        assert_eq!(driver.model.tag_key, Some("scratchpad"), "the tag stays while writing");
+        run(&mut driver, &PillState::Done { tag: Some(DoneTag::Scratchpad) }, 0.8, &mut raster);
+        assert_eq!(driver.model.done_spec().text, "ADDED");
+        assert!(driver.model.w.t < PILL_WIDTH, "closes around the badge");
+        run(&mut driver, &PillState::Done { tag: None }, 0.8, &mut raster);
+        run(&mut driver, &PillState::Processing, 0.6, &mut raster);
+        assert_eq!(driver.model.tag_key, Some("writing"));
+    }
+
+    /// The sticky note is one closed outline plus the fold, on lucide's 24 unit grid.
+    #[test]
+    fn the_sticky_note_icon_is_a_closed_outline_and_its_fold() {
+        let ends = |s: &Seg| match *s {
+            Seg::Line(x0, y0, x1, y1) => ((x0, y0), (x1, y1)),
+            Seg::Arc(cx, cy, r, from, sweep) => (
+                (cx + r * from.cos(), cy + r * from.sin()),
+                (cx + r * (from + sweep).cos(), cy + r * (from + sweep).sin()),
+            ),
+        };
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3;
+        let segments = icon_segments(Glyph::StickyNote);
+        assert_eq!(segments.len(), 11);
+        for pair in segments[..8].windows(2).chain(segments[8..].windows(2)) {
+            assert!(near(ends(&pair[0]).1, ends(&pair[1]).0), "a gap after {:?}", pair[0]);
+        }
+        assert!(near(ends(&segments[7]).1, ends(&segments[0]).0), "the outline closes");
+        for s in &segments {
+            let (a, b) = ends(s);
+            for (x, y) in [a, b] {
+                assert!((0.0..=24.0).contains(&x) && (0.0..=24.0).contains(&y), "{s:?} leaves the grid");
+            }
+        }
+    }
+
+    #[test]
+    fn pill_position_unset_keeps_the_classic_place() {
+        // Older settings: 48 design units, growing with the pill size, as before.
+        let gap = bottom_gap(None, 1.75, 0.7, 1600.0, 120.0);
+        assert!((gap - 48.0 * 1.75 * 0.7).abs() < 1e-3, "{gap}");
+        assert!((bottom_gap(None, 1.0, 1.0, 1040.0, 80.0) - 48.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pill_position_is_dip_and_ignores_the_pill_size() {
+        for user in [0.4, 0.7, 1.5] {
+            assert_eq!(bottom_gap(Some(200), 1.5, user, 1600.0, 150.0), 300.0);
+            assert_eq!(bottom_gap(Some(200), 1.0, user, 1040.0, 150.0), 200.0);
+        }
+    }
+
+    #[test]
+    fn pill_position_stays_between_the_taskbar_and_the_middle() {
+        // Lower edge: never below the minimum, never below the work area.
+        assert_eq!(bottom_gap(Some(0), 1.0, 1.0, 1040.0, 80.0), MIN_OFFSET_DIP as f32);
+        assert_eq!(bottom_gap(Some(0), 2.0, 1.0, 2080.0, 160.0), 2.0 * MIN_OFFSET_DIP as f32);
+        assert!(bottom_gap(Some(MIN_OFFSET_DIP), 1.0, 1.0, 10.0, 80.0) >= 0.0);
+        // Upper edge: the middle of the work area, whatever was saved (another monitor).
+        assert_eq!(bottom_gap(Some(4000), 1.0, 1.0, 1040.0, 80.0), 520.0);
+        assert_eq!(bottom_gap(Some(u32::MAX), 1.25, 1.0, 1350.0, 80.0), 675.0);
+        assert_eq!(bottom_gap(Some(600), 1.0, 1.0, 1040.0, 80.0), 520.0);
+        // The slider offers exactly that range.
+        assert_eq!(max_offset_dip(1040.0), 520);
+        assert_eq!(max_offset_dip(865.7), 432);
+        assert_eq!(max_offset_dip(4.0), MIN_OFFSET_DIP);
+    }
+
+    /// Frames of `state` in `style` at a DPI and pill size until it settled.
+    fn settled_frame(style: PillStyle, state: &PillState, dpi: f32, user: f32) -> FrameInfo {
+        let mut driver = Driver::new();
+        driver.style = Some(style);
+        let mut raster = FakeRaster::new();
+        let phrase = || "paste clipboard".to_string();
+        let mut info = driver.frame(state, 0.0, dpi, user, (1, 1), &mut raster, &phrase);
+        for _ in 0..(3 * 60) {
+            info = driver.frame(state, 1.0 / 60.0, dpi, user, (1, 1), &mut raster, &phrase);
+        }
+        info
+    }
+
+    #[test]
+    fn a_high_pill_never_leaves_the_work_area_while_it_grows_upward() {
+        let long = "Das ist ein deutlich laengerer Test des Live-Transkripts, der ueber mehrere \
+            Zeilen laeuft, damit man sieht, wie die Pill nach oben waechst und aeltere Zeilen \
+            oben aus dem sichtbaren Bereich verschwinden, auch bei der groessten Pill."
+            .to_string();
+        let states = [
+            PillState::Recording { level: 0.5, live_text: String::new(), mode: PillMode::Dictate },
+            PillState::Recording { level: 0.5, live_text: long.clone(), mode: PillMode::Dictate },
+            PillState::Error { message: long, retry: true },
+        ];
+        for style in PillStyle::ALL {
+            for (dpi, user) in [(1.0, 1.5), (1.75, 1.5), (3.0, 1.5), (1.0, 0.4), (1.75, 0.7)] {
+                let rest = settled_frame(style, &states[0], dpi, user);
+                let rest_above = (rest.height - rest.bottom) as f32;
+                for (index, state) in states.iter().enumerate() {
+                    let info = settled_frame(style, state, dpi, user);
+                    let above = (info.height - info.bottom) as f32;
+                    if index > 0 {
+                        assert!(above > rest_above * 1.5, "{style:?} {dpi} {user}: {index} must grow upward");
+                    }
+                    // Work areas from a phone-sized panel to a 4K screen, in physical pixels.
+                    for area_dip in [240.0_f32, 400.0, 720.0, 1040.0, 2100.0] {
+                        let area = area_dip * dpi;
+                        for offset in [None, Some(0), Some(48), Some(300), Some(u32::MAX)] {
+                            let gap = bottom_gap(offset, dpi, user, area, above);
+                            let top = area - gap - above;
+                            assert!(gap >= 0.0, "{style:?} {dpi} {user} {area_dip} {offset:?}: below the work area");
+                            assert!(gap <= area / 2.0 + 1e-3, "{style:?}: past the middle");
+                            // The window fits whenever it can fit at all.
+                            if above <= area {
+                                assert!(top >= -1e-3, "{style:?} {dpi} {user} {area_dip} {offset:?}: top {top}");
+                            } else {
+                                assert_eq!(gap, 0.0);
+                            }
+                        }
+                    }
+                    // On a normal screen the highest pill keeps its place while it grows.
+                    let area = 1040.0 * dpi;
+                    let high = bottom_gap(Some(u32::MAX), dpi, user, area, rest_above);
+                    assert_eq!(bottom_gap(Some(u32::MAX), dpi, user, area, above), high, "{style:?} {dpi} {user} jumps");
+                }
+            }
+        }
+    }
+
     #[test]
     fn idle_pill_settles_and_stops_the_timer() {
         let mut driver = Driver::new();
@@ -4042,7 +4262,7 @@ mod win {
                 pill.driver.reset();
                 return true;
             }
-            present(hwnd, &mut pill.surface, pill.driver.pixels(), &info, dpi * user);
+            present(hwnd, &mut pill.surface, pill.driver.pixels(), &info, dpi, user);
             false
         });
         if gone {
@@ -4056,7 +4276,8 @@ mod win {
         slot: &mut Option<Surface>,
         pixels: &[u8],
         info: &FrameInfo,
-        scale: f32,
+        dpi: f32,
+        user: f32,
     ) {
         if slot.is_none() {
             let dc = CreateCompatibleDC(None);
@@ -4113,11 +4334,14 @@ mod win {
         }
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), surface.bits, count);
 
-        // Bottom center of the primary work area; the resting shape bottom
-        // stays put no matter how big the window is.
+        // Bottom center of the primary work area, at the height the user set; the
+        // resting shape bottom stays put no matter how big the window is, unless the
+        // window would reach above the work area.
         let area = work_area();
+        let above_rest = (info.height - info.bottom) as f32;
+        let gap = bottom_gap(offset(), dpi, user, (area.bottom - area.top) as f32, above_rest);
         let x = area.left + (area.right - area.left - info.width) / 2;
-        let y = area.bottom - (BOTTOM_OFFSET * scale).round() as i32 - (info.height - info.bottom);
+        let y = area.bottom - gap.round() as i32 - (info.height - info.bottom);
         let point_dst = POINT { x, y };
         let size = SIZE {
             cx: info.width,
@@ -4870,12 +5094,19 @@ mod win {
                 user,
             );
             shots.push(snap(&driver, info));
-            // Command and prompt forge at the start.
-            for mode in [PillMode::Command, PillMode::Forge] {
+            // Command, prompt forge and the scratchpad at the start.
+            for mode in [PillMode::Command, PillMode::Forge, PillMode::Scratchpad] {
                 let mut driver = new_driver();
                 let (info, ..) = play(&mut driver, &mut raster, &rec("", mode), 0.6, &silent, dpi, user);
                 shots.push(snap(&driver, info));
             }
+            // The scratchpad while its text is written, then Added.
+            let mut driver = new_driver();
+            play(&mut driver, &mut raster, &rec("", PillMode::Scratchpad), 1.4, &speech, dpi, user);
+            let (info, ..) = play(&mut driver, &mut raster, &PillState::Processing, 1.0, &silent, dpi, user);
+            shots.push(snap(&driver, info));
+            let (info, ..) = play(&mut driver, &mut raster, &done(DoneTag::Scratchpad), 1.0, &silent, dpi, user);
+            shots.push(snap(&driver, info));
             // Writing, then the done words.
             let mut driver = new_driver();
             play(&mut driver, &mut raster, &rec("", PillMode::Dictate), 1.4, &speech, dpi, user);
@@ -5147,6 +5378,20 @@ mod win {
                 shoot(&mut driver, &rec("", PillMode::Command), 1.4, &speech, Some("10-command"));
                 let mut driver = Driver::new();
                 shoot(&mut driver, &rec("", PillMode::Forge), 1.4, &speech, Some("11-forge"));
+
+                // The scratchpad chord: named at the start, the meter once the user
+                // speaks, named again while its text is written, then Added.
+                let mut driver = Driver::new();
+                shoot(&mut driver, &rec("", PillMode::Scratchpad), 0.6, &silent, Some("17a-scratchpad"));
+                shoot(&mut driver, &rec("", PillMode::Scratchpad), 1.4, &speech, Some("17b-scratchpad-speaking"));
+                shoot(&mut driver, &PillState::Processing, 1.0, &silent, Some("17c-scratchpad-writing"));
+                shoot(
+                    &mut driver,
+                    &PillState::Done { tag: Some(DoneTag::Scratchpad) },
+                    1.0,
+                    &silent,
+                    Some("17d-scratchpad-added"),
+                );
 
                 // Reduced motion: one calm static shape.
                 let mut driver = Driver::new();
@@ -5801,7 +6046,12 @@ mod linux {
         let logical = (info.width / dev, info.height / dev);
         // Same distance from the work area bottom as on Windows: the resting
         // shape sits `info.bottom` pixels above the window bottom.
-        let margin = (BOTTOM_OFFSET * user_scale() - info.bottom as f32 / dev as f32).round() as i32;
+        let d = dev as f32;
+        let area_height = work_area_height().unwrap_or(f32::MAX / 4.0);
+        let above_rest = (info.height - info.bottom) as f32 / d;
+        let gap = bottom_gap(offset(), 1.0, user_scale(), area_height, above_rest);
+        // A layer surface stays on the output: no negative margin at the lowest position.
+        let margin = ((gap - info.bottom as f32 / d).round() as i32).max(0);
 
         if surface.window_size != logical {
             window.set_size_request(logical.0, logical.1);
@@ -5822,7 +6072,6 @@ mod linux {
 
         // Only the resting shape takes clicks; everything around it lets them
         // through to the window below.
-        let d = dev as f32;
         let (x, y, width, height) = info.rest;
         let rect = (
             (x / d).floor() as i32,
@@ -5837,6 +6086,15 @@ mod linux {
             ));
             window.input_shape_combine_region(Some(&region));
         }
+    }
+
+    /// Height of the primary monitor's work area in logical pixels (Wayland reports the
+    /// whole monitor; layer-shell margins count from the edge other panels leave free).
+    fn work_area_height() -> Option<f32> {
+        let display = gdk::Display::default()?;
+        let monitor = display.primary_monitor().or_else(|| display.monitor(0))?;
+        let height = monitor.workarea().height();
+        (height > 0).then_some(height as f32)
     }
 
     /// Without layer-shell: bottom center of the primary monitor's work area.
@@ -6101,6 +6359,10 @@ pub fn init(
         Ordering::SeqCst,
     );
     STYLE.store(PillStyle::from_id(&settings.pill_style).index(), Ordering::SeqCst);
+    OFFSET.store(
+        settings.pill_offset.map_or(OFFSET_UNSET, |v| v.clamp(MIN_OFFSET_DIP, MAX_OFFSET_DIP)),
+        Ordering::SeqCst,
+    );
     win::make_dpi_aware();
     win::start(Box::new(on_cancel), Box::new(on_confirm))
 }
@@ -6142,6 +6404,10 @@ pub fn init(
         Ordering::SeqCst,
     );
     STYLE.store(PillStyle::from_id(&settings.pill_style).index(), Ordering::SeqCst);
+    OFFSET.store(
+        settings.pill_offset.map_or(OFFSET_UNSET, |v| v.clamp(MIN_OFFSET_DIP, MAX_OFFSET_DIP)),
+        Ordering::SeqCst,
+    );
     let result = linux::start(Box::new(on_cancel), Box::new(on_confirm));
     if result.is_err() {
         STARTED.store(false, Ordering::SeqCst);

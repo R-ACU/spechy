@@ -41,6 +41,8 @@ pub enum DictationMode {
     Command,
     /// The dictation becomes a structured prompt for an AI assistant.
     Prompt,
+    /// Held on its own chord: the text goes to the end of the scratchpad, never into an app.
+    Scratchpad,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -82,6 +84,9 @@ pub struct Hotkeys {
     /// Held like command mode: the dictation is shaped into a prompt.
     pub prompt: String,
     pub paste_last: String,
+    /// Held like push-to-talk; the text is appended to the scratchpad instead of pasted.
+    /// Older settings files load with the default, their other shortcuts stay.
+    pub scratchpad: String,
 }
 impl Default for Hotkeys {
     fn default() -> Self {
@@ -91,6 +96,8 @@ impl Default for Hotkeys {
             command: "Ctrl+Win+Shift".into(),
             prompt: "Ctrl+Win+Alt".into(),
             paste_last: "Shift+Alt+Z".into(),
+            // Keep in step with src/lib/fallback.ts.
+            scratchpad: "Ctrl+Win+X".into(),
         }
     }
 }
@@ -111,6 +118,27 @@ mod hotkey_migration_tests {
         let saved = serde_json::to_string(&changed).unwrap();
         assert_eq!(serde_json::from_str::<Hotkeys>(&saved).unwrap().paste_last, "Ctrl+Alt+P");
     }
+
+    #[test]
+    fn existing_shortcuts_survive_adding_the_scratchpad_chord() {
+        // 0.1.19 and before had no `scratchpad` chord.
+        let old = r#"{"pushToTalk":"Ctrl+F2","handsFree":"Ctrl+F3","command":"Ctrl+F4","prompt":"Ctrl+F5","pasteLast":"Ctrl+Alt+P"}"#;
+        let keys: Hotkeys = serde_json::from_str(old).unwrap();
+        assert_eq!(keys.push_to_talk, "Ctrl+F2");
+        assert_eq!(keys.hands_free, "Ctrl+F3");
+        assert_eq!(keys.command, "Ctrl+F4");
+        assert_eq!(keys.prompt, "Ctrl+F5");
+        assert_eq!(keys.paste_last, "Ctrl+Alt+P");
+        assert_eq!(keys.scratchpad, "Ctrl+Win+X");
+        assert_eq!(Hotkeys::default().scratchpad, "Ctrl+Win+X");
+        // A changed scratchpad chord is stored and comes back, the others with it.
+        let mut changed = keys;
+        changed.scratchpad = "Ctrl+Win+J".into();
+        let back: Hotkeys = serde_json::from_str(&serde_json::to_string(&changed).unwrap()).unwrap();
+        assert_eq!(back.scratchpad, "Ctrl+Win+J");
+        assert_eq!(back.push_to_talk, "Ctrl+F2");
+        assert_eq!(back.paste_last, "Ctrl+Alt+P");
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -118,17 +146,26 @@ mod hotkey_migration_tests {
 pub struct Providers {
     pub groq_api_key: String,
     pub openrouter_api_key: String,
-    /// "auto" (Groq if key present, else OpenRouter) | "groq" | "openrouter" | "custom".
-    /// "custom" is never picked by "auto": the user has to choose it.
+    /// "auto" (Groq if key present, else OpenRouter) | "groq" | "openrouter" | "custom"
+    /// | "cloudflare" (own Workers AI Worker, `server/stt`) | "local" (the library's
+    /// whisper.cpp server, started only when needed). "auto" never picks the last three.
     pub stt_provider: String,
+    /// Transcription providers tried in this order when the one before fails
+    /// (rate limit, quota, network, timeout). Empty keeps the old behaviour.
+    pub stt_fallbacks: Vec<String>,
     pub groq_model: String,
     /// OpenRouter model used for transcription (audio-capable chat model).
     pub openrouter_stt_model: String,
     /// OpenRouter chat model for the polish step.
     pub polish_model: String,
     pub polish_enabled: bool,
-    /// Which endpoint runs the cleanup step: "openrouter" | "groq" | "custom".
+    /// Which endpoint runs the cleanup step: "openrouter" | "groq" | "custom" | "cloudflare".
     pub polish_provider: String,
+    /// Cleanup providers tried in this order when the one before fails.
+    pub polish_fallbacks: Vec<String>,
+    /// Dictations with at most this many words skip the cleanup model (dictionary and
+    /// snippets still run). 0 cleans up everything.
+    pub polish_min_words: u32,
     /// Groq chat model for the cleanup step (the free tier covers this too).
     pub groq_polish_model: String,
     /// Own or local OpenAI-compatible transcription server, base url up to /v1
@@ -145,6 +182,17 @@ pub struct Providers {
     pub custom_polish_base_url: String,
     pub custom_polish_api_key: String,
     pub custom_polish_model: String,
+    /// Spechy's own Cloudflare Worker (`server/stt`), base url up to /v1. One Worker
+    /// serves transcription and cleanup with the same bearer token.
+    pub cloudflare_base_url: String,
+    pub cloudflare_api_key: String,
+    pub cloudflare_stt_model: String,
+    pub cloudflare_polish_model: String,
+    /// Library model the on-demand local server starts with; empty = best installed.
+    pub local_stt_model: String,
+    pub local_stt_port: u16,
+    /// Minutes the on-demand local server keeps running after its last request.
+    pub local_idle_minutes: u32,
 }
 impl Default for Providers {
     fn default() -> Self {
@@ -165,6 +213,16 @@ impl Default for Providers {
             custom_polish_base_url: String::new(),
             custom_polish_api_key: String::new(),
             custom_polish_model: String::new(),
+            stt_fallbacks: Vec::new(),
+            polish_fallbacks: Vec::new(),
+            polish_min_words: 0,
+            cloudflare_base_url: String::new(),
+            cloudflare_api_key: String::new(),
+            cloudflare_stt_model: "@cf/openai/whisper-large-v3-turbo".into(),
+            cloudflare_polish_model: "@cf/mistralai/mistral-small-3.1-24b-instruct".into(),
+            local_stt_model: String::new(),
+            local_stt_port: 8178,
+            local_idle_minutes: 2,
         }
     }
 }
@@ -338,6 +396,32 @@ impl Default for StyleSettings {
     }
 }
 
+/// Counters of the close-window hint (`close_hint.rs`). Older settings files load with
+/// nothing shown yet.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CloseHintState {
+    /// How often it was shown; an ignored one counts too.
+    pub shown: u32,
+    /// Unix ms of the last showing, 0 = never.
+    pub last_shown_ms: i64,
+    /// "Got it" or "Close now" was clicked: never again.
+    pub ended: bool,
+}
+
+/// The "Star on GitHub" line on Home after an update (`star_ask.rs`). Older settings files load
+/// with nothing asked yet.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StarAskState {
+    /// The updated version the line asks for until one of its buttons is clicked.
+    pub pending: Option<String>,
+    /// How many updates have asked (at most `star_ask::MAX_ASKS`).
+    pub asked: u32,
+    /// "Star on GitHub" was clicked: never again.
+    pub ended: bool,
+}
+
 /// Default clipboard command, keep in step with src/lib/fallback.ts.
 pub const DEFAULT_CLIPBOARD_PHRASE: &str = "paste clipboard";
 
@@ -349,6 +433,10 @@ pub struct Settings {
     pub app_language: String,
     /// Theme id from src/themes/registry.ts ("ascii" by default, "system", "light", "dark", ...).
     pub theme: String,
+    /// Sidebar pages switched off in Settings > Sidebar ("insights", "dictionary", "snippets",
+    /// "scratchpad", "style", "games", "help"). Only the navigation hides, every feature keeps
+    /// working; Home and Settings always stay. Older settings files load with every page shown.
+    pub sidebar_hidden: Vec<String>,
     /// Whisper language hints, e.g. ["de", "en"]. Empty = auto.
     pub dictation_languages: Vec<String>,
     /// The language the user mainly speaks, sent to the transcriber so fast or
@@ -365,6 +453,10 @@ pub struct Settings {
     /// Look of the pill: "halftone", "classic" or "line" (`pill::PillStyle`). Older settings
     /// files without it load as "halftone".
     pub pill_style: String,
+    /// Height of the pill above the bottom of the work area in DIP, independent of the pill
+    /// size (Settings > Pill > Position). `None` (also older settings files) keeps the classic
+    /// place: 48 design units that grow with `pill_scale`, 34 DIP at the default 70 %.
+    pub pill_offset: Option<u32>,
     pub dictation_reminder: bool,
     pub sounds: bool,
     /// Mute other apps (music, videos) while the microphone records.
@@ -383,13 +475,23 @@ pub struct Settings {
     pub suggest_words: bool,
     /// How often the pill said "next time, say <clipboard phrase>" after a manual Ctrl+V.
     pub clipboard_hint_count: u32,
+    /// The "close the window to free up RAM" hint (`close_hint.rs`). Owned by the backend:
+    /// a page's settings save never changes it (`commands::set_settings`).
+    pub close_hint: CloseHintState,
+    /// The version this installation last started as (release builds, `star_ask.rs`). `None` on
+    /// settings files from before it existed. Owned by the backend like `close_hint`.
+    pub last_run_version: Option<String>,
+    /// The "Star on GitHub" line after an update (`star_ask.rs`). Owned by the backend.
+    pub star_ask: StarAskState,
     /// Code mode in terminals/IDEs: technical terms, no prose reformatting.
     pub vibe_coding: bool,
     /// Extra process names (lowercase, e.g. "code.exe") treated as coding apps.
     pub vibe_coding_apps: Vec<String>,
     pub providers: Providers,
     pub style: StyleSettings,
-    /// When true, dictations go to the scratchpad instead of the focused app.
+    /// Left over from 0.1.13 and before ("pin dictations to the scratchpad"). Ignored: the
+    /// scratchpad has its own chord (`Hotkeys::scratchpad`), an old pin must never send every
+    /// dictation there. Kept so older files load and save unchanged.
     pub scratchpad_pinned: bool,
     pub onboarded: bool,
     /// Spoken phrase that puts the clipboard text at that spot of a dictation. Several phrases
@@ -405,6 +507,7 @@ impl Default for Settings {
             app_language: "en".into(),
             // Keep in step with DEFAULT_THEME in src/lib/theme.ts.
             theme: "ascii".into(),
+            sidebar_hidden: Vec::new(),
             dictation_languages: vec!["de".into(), "en".into()],
             primary_language: String::new(),
             microphone: String::new(),
@@ -413,6 +516,7 @@ impl Default for Settings {
             show_pill_always: false,
             pill_scale: 70,
             pill_style: "halftone".into(),
+            pill_offset: None,
             dictation_reminder: true,
             sounds: true,
             mute_while_dictating: false,
@@ -422,6 +526,9 @@ impl Default for Settings {
             use_screen_context: true,
             suggest_words: true,
             clipboard_hint_count: 0,
+            close_hint: CloseHintState::default(),
+            last_run_version: None,
+            star_ask: StarAskState::default(),
             vibe_coding: true,
             vibe_coding_apps: vec![],
             providers: Providers::default(),
@@ -643,5 +750,92 @@ mod tests {
         assert_eq!(back.pill_style, "classic");
         assert_eq!(back.pill_scale, 55);
         assert_eq!(Settings::default().pill_style, "halftone");
+    }
+
+    #[test]
+    fn settings_without_a_pill_position_keep_the_classic_place() {
+        // 0.1.19 and before had no `pillOffset`: the pill stays where it always was.
+        let raw = r#"{"userName":"x","pillScale":55,"pillStyle":"line"}"#;
+        let s: Settings = serde_json::from_str(raw).expect("old settings.json must load");
+        assert_eq!(s.pill_offset, None);
+        assert_eq!(s.pill_scale, 55);
+        assert_eq!(Settings::default().pill_offset, None);
+        // Saved again it stays unset (null), and a set position comes back as it was.
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""pillOffset":null"#));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.pill_offset, None);
+        let mut s = s;
+        s.pill_offset = Some(240);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.pill_offset, Some(240));
+        assert_eq!(back.pill_scale, 55);
+    }
+
+    #[test]
+    fn settings_from_before_the_sidebar_section_show_every_page_and_get_the_scratchpad_chord() {
+        // 0.1.19 and before had neither `sidebarHidden` nor `hotkeys.scratchpad`.
+        let raw = r#"{"userName":"x","theme":"dark","scratchpadPinned":true,
+            "hotkeys":{"pushToTalk":"Ctrl+Win","handsFree":"Ctrl+Win+Space","command":"Ctrl+Win+Shift","prompt":"Ctrl+Win+Alt","pasteLast":"Shift+Alt+Z"}}"#;
+        let s: Settings = serde_json::from_str(raw).expect("old settings.json must load");
+        assert!(s.sidebar_hidden.is_empty(), "every page stays in the sidebar");
+        assert_eq!(s.hotkeys.scratchpad, "Ctrl+Win+X");
+        assert_eq!(s.hotkeys.push_to_talk, "Ctrl+Win");
+        assert_eq!(s.theme, "dark");
+        assert!(s.scratchpad_pinned, "an old pin still loads (and stays ignored by the pipeline)");
+        assert!(Settings::default().sidebar_hidden.is_empty());
+        // Saved again, hidden pages come back in their order.
+        let mut s = s;
+        s.sidebar_hidden = vec!["style".into(), "games".into()];
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""sidebarHidden":["style","games"]"#), "{json}");
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.sidebar_hidden, vec!["style".to_string(), "games".to_string()]);
+        assert_eq!(back.hotkeys.scratchpad, "Ctrl+Win+X");
+    }
+
+    #[test]
+    fn settings_from_before_the_star_line_load_with_nothing_asked() {
+        // 0.1.19 and before had neither `lastRunVersion` nor `starAsk`.
+        let raw = r#"{"userName":"x","onboarded":true,"theme":"halftone"}"#;
+        let s: Settings = serde_json::from_str(raw).expect("old settings.json must load");
+        assert_eq!(s.last_run_version, None);
+        assert_eq!(s.star_ask, StarAskState { pending: None, asked: 0, ended: false });
+        assert!(s.onboarded);
+        assert_eq!(s.theme, "halftone");
+        let mut s = s;
+        s.last_run_version = Some("0.1.20".into());
+        s.star_ask = StarAskState { pending: Some("0.1.20".into()), asked: 1, ended: false };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""lastRunVersion":"0.1.20""#), "{json}");
+        assert!(json.contains(r#""starAsk":{"pending":"0.1.20","asked":1,"ended":false}"#), "{json}");
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.star_ask, s.star_ask);
+        assert_eq!(back.last_run_version.as_deref(), Some("0.1.20"));
+    }
+
+    #[test]
+    fn settings_from_before_the_close_hint_load_with_nothing_shown() {
+        // 0.1.19 and before had no `closeHint`.
+        let raw = r#"{"userName":"x","theme":"ascii","clipboardHintCount":4,"sounds":false}"#;
+        let s: Settings = serde_json::from_str(raw).expect("old settings.json must load");
+        assert_eq!(s.close_hint, CloseHintState { shown: 0, last_shown_ms: 0, ended: false });
+        assert_eq!(s.clipboard_hint_count, 4);
+        assert!(!s.sounds);
+        assert_eq!(Settings::default().close_hint, CloseHintState::default());
+        // A partial entry fills the rest, and saved counters come back.
+        let s: Settings = serde_json::from_str(r#"{"closeHint":{"shown":2}}"#).unwrap();
+        assert_eq!(s.close_hint, CloseHintState { shown: 2, last_shown_ms: 0, ended: false });
+        let mut s = s;
+        s.close_hint = CloseHintState { shown: 3, last_shown_ms: 1_700_000_000_000, ended: true };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""closeHint":{"shown":3,"lastShownMs":1700000000000,"ended":true}"#), "{json}");
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap().close_hint, s.close_hint);
+    }
+
+    #[test]
+    fn the_scratchpad_mode_is_named_like_the_frontend_expects() {
+        assert_eq!(serde_json::to_string(&DictationMode::Scratchpad).unwrap(), r#""scratchpad""#);
+        assert_eq!(serde_json::from_str::<DictationMode>(r#""scratchpad""#).unwrap(), DictationMode::Scratchpad);
     }
 }

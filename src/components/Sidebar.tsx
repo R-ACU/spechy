@@ -1,31 +1,23 @@
 import { useRef } from "react";
-import { AudioLines, BarChart3, BookMarked, CircleHelp, Gamepad2, LayoutGrid, Scissors, Settings, Type } from "lucide-react";
-import type { LucideIcon } from "lucide-react";
+import { AudioLines } from "lucide-react";
 import { t, useStore } from "../lib/store";
 import { useSlidingIndicator } from "../lib/slidingIndicator";
-
-const main: { id: string; label: string; Icon: LucideIcon }[] = [
-  { id: "home", label: "Home", Icon: LayoutGrid },
-  { id: "insights", label: "Insights", Icon: BarChart3 },
-  { id: "dictionary", label: "Dictionary", Icon: BookMarked },
-  { id: "snippets", label: "Snippets", Icon: Scissors },
-  { id: "style", label: "Style", Icon: Type },
-  { id: "games", label: "Games", Icon: Gamepad2 },
-];
-
-const bottom: { id: string; label: string; Icon: LucideIcon }[] = [
-  { id: "settings", label: "Settings", Icon: Settings },
-  { id: "help", label: "Help", Icon: CircleHelp },
-];
+import { isHidden, NAV_BOTTOM, NAV_MAIN, type NavEntry } from "../lib/nav";
 
 export default function Sidebar({ collapsed, activeId }: { collapsed: boolean; activeId: string }) {
   const { navigate, settings } = useStore();
   const lang = settings.appLanguage;
   const navRef = useRef<HTMLElement>(null);
   const indicatorRef = useRef<HTMLDivElement>(null);
-  useSlidingIndicator(navRef, indicatorRef, ".nav-item.active", activeId);
+  // Pages switched off in Settings > Sidebar are left out; Home and Settings always stay.
+  const shown = (list: NavEntry[]) => list.filter((e) => !isHidden(settings.sidebarHidden, e.id));
+  const main = shown(NAV_MAIN);
+  const bottom = shown(NAV_BOTTOM);
+  // Switching a page on or off moves the others: the highlight jumps along instead of gliding.
+  const layout = [...main, ...bottom].map((e) => e.id).join(",");
+  useSlidingIndicator(navRef, indicatorRef, ".nav-item.active", activeId, layout);
 
-  const item = ({ id, label, Icon }: { id: string; label: string; Icon: LucideIcon }) => (
+  const item = ({ id, label, Icon }: NavEntry) => (
     <button
       key={id}
       className={`nav-item ${activeId === id ? "active" : ""}`}

@@ -2,7 +2,10 @@
 // import.meta.env.DEV, and the backend commands refuse to work in release builds. No coin
 // balance here on purpose: the balance only appears inside Games.
 import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { requestCloseHint } from "../../lib/closeHint";
+import { showStarLineDev } from "../../lib/starLine";
+import { api } from "../../lib/ipc";
 import { displayedBalance, economyDev, economySnapshot, holdBalance, loadEconomy, useEconomy } from "../../lib/economy";
 import { holdRankWatch, markRankSeen, showRankUp } from "../games/rank/rankHost";
 import type { BoxId } from "../../lib/ipc";
@@ -13,7 +16,7 @@ import { Group, Row } from "./parts";
 const BOX_NAMES: [BoxId, string][] = [["basic", "Basic"], ["premium", "Premium"], ["mythic", "Mythic"]];
 
 export default function Developer() {
-  const { toast, settings } = useStore();
+  const { toast, settings, navigate, view } = useStore();
   const { state } = useEconomy();
   const [confirmReset, setConfirmReset] = useState(false);
 
@@ -90,6 +93,34 @@ export default function Developer() {
       <Group label="Notices">
         <Row label="Return notice" sub="Opens the one-time notice bottom right, without the once-only check.">
           <Button variant="secondary" size="sm" onClick={() => void run(() => invoke("notice_dev_show"), "")}>Show</Button>
+        </Row>
+        <Row label="Close window hint" sub="Closes Settings and shows the hint with the measured WebView memory, without the timing rule and without counting. Got it and Close now do not end it here.">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void run(async () => {
+              // The browser preview has no WebView to measure: a sample number.
+              const mb = isTauri() ? await invoke<number | null>("close_hint_dev_memory") : 420;
+              if (mb == null) throw new Error("The WebView memory could not be measured.");
+              navigate(view);
+              window.setTimeout(() => requestCloseHint({ mb, dev: true }), 250);
+            }, "")}
+          >
+            Show close hint now
+          </Button>
+        </Row>
+        <Row label="Star line" sub="Closes Settings and shows the GitHub star line on Home with this version, without the update rule and without counting. Its buttons do not answer the backend here.">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void run(async () => {
+              const version = isTauri() ? await api.getAppVersion() : "0.1.20";
+              showStarLineDev(version);
+              navigate("home");
+            }, "")}
+          >
+            Show star line now
+          </Button>
         </Row>
       </Group>
       <p className="set-row-sub muted dev-note">Only in development builds. None of this exists in a release build.</p>

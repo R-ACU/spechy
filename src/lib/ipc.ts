@@ -5,7 +5,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type Phase = "idle" | "recording" | "transcribing" | "polishing" | "error";
 /** Error text of install_update while a dictation runs (commands.rs DICTATION_RUNNING). */
 export const DICTATION_RUNNING = "dictation-running";
-export type DictationMode = "push-to-talk" | "hands-free" | "command" | "prompt";
+/** "scratchpad": its own chord, the text goes to the end of the scratchpad instead of an app. */
+export type DictationMode = "push-to-talk" | "hands-free" | "command" | "prompt" | "scratchpad";
 
 export interface DictationState {
   phase: Phase;
@@ -21,12 +22,13 @@ export interface UpdateInfo { version: string; available: boolean; downloadUrl: 
 
 export interface Toast { kind: "info" | "error" | "success"; message: string }
 
-export interface Hotkeys { pushToTalk: string; handsFree: string; command: string; prompt: string; pasteLast: string }
+/** `scratchpad`: held like push-to-talk, the text is appended to the scratchpad (default "Ctrl+Win+X"). */
+export interface Hotkeys { pushToTalk: string; handsFree: string; command: string; prompt: string; pasteLast: string; scratchpad: string }
 
-export type SttProvider = "auto" | "groq" | "openrouter" | "custom";
-export type PolishProvider = "openrouter" | "groq" | "custom";
-/** Which catalogue the model picker asks for. */
-export type ModelSource = "groq" | "openrouter" | "custom_stt" | "custom_polish";
+export type SttProvider = "auto" | "groq" | "openrouter" | "custom" | "cloudflare" | "local";
+export type PolishProvider = "openrouter" | "groq" | "custom" | "cloudflare";
+/** Which catalogue the model picker asks for (also the provider id for `test_provider`). */
+export type ModelSource = "groq" | "openrouter" | "custom_stt" | "custom_polish" | "cloudflare_stt" | "cloudflare_polish";
 
 export interface Providers {
   groqApiKey: string;
@@ -47,6 +49,31 @@ export interface Providers {
   customPolishBaseUrl: string;
   customPolishApiKey: string;
   customPolishModel: string;
+  /** Ordered stand ins after `sttProvider`: "groq" | "openrouter" | "cloudflare" | "local" | "custom", never "auto" or the main provider. */
+  sttFallbacks: string[];
+  /** Ordered stand ins after `polishProvider`: "groq" | "openrouter" | "cloudflare" | "custom". */
+  polishFallbacks: string[];
+  /** Own Cloudflare Worker (server/stt), base url up to and including /v1. Shared by transcription and cleanup. */
+  cloudflareBaseUrl: string;
+  /** Bearer token of the Worker (STT_TOKEN). */
+  cloudflareApiKey: string;
+  cloudflareSttModel: string;
+  cloudflarePolishModel: string;
+  /** Local model library id for the on demand whisper.cpp server; "" picks the best installed one. */
+  localSttModel: string;
+  localSttPort: number;
+  /** Minutes the server Spechy started on demand keeps running after its last use. */
+  localIdleMinutes: number;
+  /** Dictations with at most this many words skip cleanup; 0 cleans up everything. */
+  polishMinWords: number;
+}
+
+/** Live state of the provider chain (RAM only in the backend). */
+export interface ChainStatus {
+  /** Providers skipped until `untilMs` after a rate limit or an exhausted daily quota. */
+  blocked: { provider: string; stage: "stt" | "polish"; untilMs: number }[];
+  localRunning: boolean;
+  localStartedByChain: boolean;
 }
 
 export interface ModelInfo { id: string; name: string; audio: boolean; free: boolean }
@@ -126,6 +153,8 @@ export interface Settings {
   appLanguage: "en" | "de";
   /** Theme id, resolved in src/lib/theme.ts ("system" | "light" | "dark" | extra themes). Stored as a plain string by the backend. */
   theme: string;
+  /** Sidebar pages switched off in Settings > Sidebar (ids from src/lib/nav.ts). Only the navigation hides; Home and Settings always stay. */
+  sidebarHidden: string[];
   dictationLanguages: string[];
   /** Language the user mainly speaks: "de", "en", "auto", or "" to follow the first dictation language. */
   primaryLanguage: string;
@@ -137,6 +166,9 @@ export interface Settings {
   pillScale: number;
   /** Look of the pill, an id from `pill_styles` ("halftone", "classic", "line"). Older settings load as "halftone". */
   pillStyle: string;
+  /** Height of the pill above the work area bottom in DIP, independent of the size. null: the
+   *  classic place (48 design units growing with pillScale), also for older settings files. */
+  pillOffset: number | null;
   dictationReminder: boolean;
   sounds: boolean;
   /** Mute other apps (music, videos) while the microphone records. */
@@ -152,10 +184,17 @@ export interface Settings {
   suggestWords: boolean;
   /** How often the pill suggested the spoken clipboard command after a manual Ctrl+V. */
   clipboardHintCount: number;
+  /** Close-window hint counters, owned by the backend (close_hint.rs): a settings save never changes them. */
+  closeHint: { shown: number; lastShownMs: number; ended: boolean };
+  /** The version this installation last started as (release builds, star_ask.rs); null on older settings. Backend owned. */
+  lastRunVersion: string | null;
+  /** "Star on GitHub" line on Home after an update: `pending` is the updated version it asks for. Backend owned. */
+  starAsk: { pending: string | null; asked: number; ended: boolean };
   vibeCoding: boolean;
   vibeCodingApps: string[];
   providers: Providers;
   style: StyleSettings;
+  /** Left over from 0.1.13 and before; ignored by the backend (the scratchpad has its own chord). */
   scratchpadPinned: boolean;
   onboarded: boolean;
   /** Leaderboard server: https, or http on this machine. Empty = debug default in dev builds, none in release. */
@@ -293,6 +332,8 @@ export const api = {
   stopMicTest: () => invoke<void>("stop_mic_test"),
   testProvider: (provider: ModelSource, apiKey: string) => invoke<string>("test_provider", { provider, apiKey }),
   listModels: (provider: ModelSource, refresh = false) => invoke<ModelInfo[]>("list_models", { provider, refresh }),
+  /** Which providers of the chain are paused right now and whether the on demand local server runs. */
+  chainStatus: () => invoke<ChainStatus>("chain_status"),
   // local model library
   localHardware: () => invoke<HardwareProfile>("local_hardware"),
   listLocalModels: () => invoke<LocalModelFit[]>("list_local_models"),
@@ -315,9 +356,11 @@ export const api = {
   getAppVersion: () => invoke<string>("get_app_version"),
   // pill look (Settings > Pill)
   pillStyles: (dpr: number) => invoke<PillStyleCard[]>("pill_styles", { dpr }),
-  /** Shows the real pill for holdMs (0 ends it) at an unsaved size and style. */
-  pillPreview: (holdMs: number, scale?: number, style?: string) =>
-    invoke<void>("pill_preview", { holdMs, scale: scale ?? null, style: style ?? null }),
+  /** Shows the real pill for holdMs (0 ends it) at an unsaved size, style or position (DIP). */
+  pillPreview: (holdMs: number, scale?: number, style?: string, offset?: number) =>
+    invoke<void>("pill_preview", { holdMs, scale: scale ?? null, style: style ?? null, offset: offset ?? null }),
+  /** Position slider range in DIP for the primary monitor (taskbar to the middle). */
+  pillOffsetRange: () => invoke<{ min: number; max: number }>("pill_offset_range"),
   // dictation control (UI buttons; hotkeys work without these)
   getState: () => invoke<DictationState>("get_state"),
   startDictation: (mode: DictationMode) => invoke<void>("start_dictation", { mode }),
@@ -357,7 +400,8 @@ export const api = {
   applyTransform: (transformId: string, text: string) => invoke<string>("apply_transform", { transformId, text }),
   // scratchpad
   getScratchpad: () => invoke<string>("get_scratchpad"),
-  setScratchpad: (text: string) => invoke<void>("set_scratchpad", { text }),
+  /** `base`: the text the page last got from the backend, so a dictation that arrived meanwhile is kept. Returns what was stored. */
+  setScratchpad: (text: string, base?: string) => invoke<string>("set_scratchpad", { text, base: base ?? null }),
   // stats / data
   getStats: () => invoke<Stats>("get_stats"),
   exportData: () => invoke<string>("export_data"), // returns path of the written JSON file
@@ -379,6 +423,14 @@ export const api = {
   minimizeWindow: () => invoke<void>("window_minimize"),
   toggleMaximizeWindow: () => invoke<void>("window_toggle_maximize"),
   closeWindow: () => invoke<void>("window_close"), // destroys the webview, app stays in tray
+  /** Focus came back to the window: the backend applies the close hint's rule and counts a showing.
+   *  Returns the WebView memory to show in MB, or null. */
+  closeHintOffer: (openForMs: number, awayForMs: number, blocked: boolean) =>
+    invoke<number | null>("close_hint_offer", { openForMs, awayForMs, blocked }),
+  /** "Got it" or "Close now": the close hint never comes back. */
+  closeHintEnd: () => invoke<void>("close_hint_end"),
+  /** The star line on Home: "Star on GitHub" (starred, never again) or "Not now" (until the next update). */
+  starAskAnswer: (starred: boolean) => invoke<void>("star_ask_answer", { starred }),
   // games economy (use src/lib/economy.ts in views: it keeps the shared state and the browser mock)
   economyState: () => invoke<EconomyState>("economy_state"),
   economyMarkRankSeen: (tier: number, division: number | null) => invoke<void>("economy_mark_rank_seen", { tier, division }),

@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
-import { FolderOpen, RotateCcw } from "lucide-react";
+import { ArrowUpRight, FolderOpen, RotateCcw } from "lucide-react";
 import { api } from "../lib/ipc";
 import { t, useStore } from "../lib/store";
 import { safe } from "../lib/fallback";
+import { REPO_URL } from "../lib/starLine";
 import { Button, Kbd } from "../components/ui";
 import UpdateCheck from "../components/UpdateCheck";
+import GitHubMark from "../components/GitHubMark";
 
 function Chord({ chord }: { chord: string }) {
   const parts = chord.split("+").filter(Boolean);
@@ -58,6 +60,10 @@ export default function Help() {
             <Chord chord={settings.hotkeys.prompt} />
             <p className="muted">Prompt forge: hold and speak freely. Spechy shapes it into a structured prompt for AI chats.</p>
           </div>
+          <div className="help-row">
+            <Chord chord={settings.hotkeys.scratchpad} />
+            <p className="muted">Scratchpad: hold and speak. The text is added to your scratchpad instead of the app you are in.</p>
+          </div>
           <p className="muted">Press Escape while recording to cancel without inserting anything.</p>
           <div className="help-row">
             <Chord chord={settings.hotkeys.pasteLast} />
@@ -80,9 +86,13 @@ export default function Help() {
           <h2 className="help-title">About</h2>
           <p className="muted">Spechy {version ? `version ${version}` : "version unknown"}</p>
           <p className="muted">Press Ctrl and comma to open settings from anywhere in the app.</p>
-          <div className="help-actions">
+          <div className="help-actions help-actions-row">
             <Button variant="secondary" onClick={() => void update({ onboarded: false })}>
               <RotateCcw size={16} />Replay onboarding
+            </Button>
+            {/* Always here, also after the star line on Home has ended. Opens the repo page. */}
+            <Button variant="ghost" className="help-star" onClick={() => { void api.openUrl(REPO_URL).catch(() => {}); }}>
+              <GitHubMark size={16} />Star on GitHub<ArrowUpRight size={13} strokeWidth={2.2} aria-hidden="true" />
             </Button>
           </div>
         </section>

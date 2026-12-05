@@ -4,6 +4,7 @@ import { api, events, type FailedDictation, type HistoryEntry, type Stats } from
 import { t, useStore } from "../lib/store";
 import { MOCK, mockFailed, mockHistoryPage, mockStats, safe } from "../lib/fallback";
 import { Button, Dialog, IconButton, Kbd, Menu, compactNumber, dayLabel, formatTime } from "../components/ui";
+import StarLine from "../components/StarLine";
 
 const PAGE = 50;
 
@@ -272,6 +273,9 @@ export default function Home() {
           )}
         </div>
       </div>
+
+      {/* After an update: the GitHub star line (renders nothing otherwise). */}
+      <StarLine />
 
       <div className="home-stats">
         <div className="home-stat"><span className="stat-num">{compactNumber(stats?.totalWords ?? 0)}</span><span className="stat-label">{t("total words", lang)}</span></div>

@@ -13,7 +13,8 @@
 //!   and ignored, so it can never end or start a chord.
 //! - A timer on the hook thread reconciles the tracked keys with
 //!   `GetAsyncKeyState` (a key-up can be missed on the secure desktop or while the
-//!   hook was briefly gone) and re-installs the hook once per second.
+//!   hook was briefly gone) and re-installs the hook once per second. A key the hook
+//!   swallowed never reaches that state, so the reconcile does not judge it.
 //!
 //! Start menu: Windows opens it when a Win press ends without another key in
 //! between. Only a Win press that actually drove one of our chords gets the
@@ -35,6 +36,9 @@ pub enum HotkeyEvent {
     CommandUp,
     PromptDown,
     PromptUp,
+    /// The scratchpad chord: held like push-to-talk, the text goes to the scratchpad.
+    ScratchpadDown,
+    ScratchpadUp,
     Escape,
     PasteLast,
     /// A key while a field is being watched for corrected words (`screen_context`).
@@ -50,6 +54,21 @@ pub struct HotkeyConfig {
     pub command: String,
     pub prompt: String,
     pub paste_last: String,
+    pub scratchpad: String,
+}
+
+impl HotkeyConfig {
+    /// The chords of the saved settings.
+    pub fn from_settings(keys: &crate::model::Hotkeys) -> Self {
+        HotkeyConfig {
+            push_to_talk: keys.push_to_talk.clone(),
+            hands_free: keys.hands_free.clone(),
+            command: keys.command.clone(),
+            prompt: keys.prompt.clone(),
+            paste_last: keys.paste_last.clone(),
+            scratchpad: keys.scratchpad.clone(),
+        }
+    }
 }
 
 /// `dwExtraInfo` of every key event Spechy injects itself (paste, copy, mask key).
@@ -136,6 +155,7 @@ struct Chords {
     command: Vec<u16>,
     prompt: Vec<u16>,
     paste_last: Vec<u16>,
+    scratchpad: Vec<u16>,
 }
 
 impl Chords {
@@ -146,6 +166,7 @@ impl Chords {
             command: parse_chord(&config.command).unwrap_or_default(),
             prompt: parse_chord(&config.prompt).unwrap_or_default(),
             paste_last: parse_chord(&config.paste_last).unwrap_or_default(),
+            scratchpad: parse_chord(&config.scratchpad).unwrap_or_default(),
         }
     }
 }
@@ -192,7 +213,7 @@ const PASTE_HINT_WINDOW_MS: u64 = 2000;
 /// Published by the hook for the worker and the pipeline.
 static PTT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PTT_HELD: AtomicBool = AtomicBool::new(false);
-/// 0 none, 1 push-to-talk, 2 command, 3 prompt: the hold chord that is down.
+/// 0 none, 1 push-to-talk, 2 command, 3 prompt, 4 scratchpad: the hold chord that is down.
 static HOLD: AtomicU8 = AtomicU8::new(0);
 /// Worker side: a PttDown has been handed to the callback and awaits its PttUp.
 static PTT_EMITTED: AtomicBool = AtomicBool::new(false);
@@ -207,6 +228,11 @@ const RECONCILE_GRACE_MS: u64 = 300;
 /// state says "up" although the finger is down. The reconcile leaves such a key
 /// alone for this long; a real event of that key ends the doubt earlier.
 const POLLUTION_MS: u64 = 60_000;
+/// A swallowed key is invisible to the system key state. If its key-up was lost and
+/// no other key is held any more, the reconcile lets it go after this long without
+/// an event of its own: longer than any keyboard repeat delay (Windows: up to 1 s),
+/// so a key that is really held keeps itself alive through its autorepeat.
+const HIDDEN_SILENCE_MS: u64 = 2_000;
 /// Timer period of the hook thread (reconcile), and the hook is re-installed
 /// every `REINSTALL_TICKS` ticks.
 const TICK_MS: u32 = 250;
@@ -251,7 +277,7 @@ pub fn mark_delivered(on: bool) {
     DELIVERED_MS.store(if on { now_ms() } else { 0 }, Ordering::SeqCst);
 }
 
-/// True while one of the hold chords (push-to-talk, command, prompt) is down.
+/// True while one of the hold chords (push-to-talk, command, prompt, scratchpad) is down.
 /// The pipeline's watchdog ends a held dictation once this stays false.
 pub fn hold_active() -> bool {
     HOLD.load(Ordering::SeqCst) != 0
@@ -274,6 +300,8 @@ enum Message {
     CommandUp,
     PromptDown,
     PromptUp,
+    ScratchpadDown,
+    ScratchpadUp,
     Escape,
     /// A real key press while `Env::watch_keys`.
     Typed,
@@ -286,6 +314,7 @@ enum Hold {
     Ptt,
     Command,
     Prompt,
+    Scratchpad,
 }
 
 impl Hold {
@@ -294,6 +323,7 @@ impl Hold {
             Hold::Ptt => 1,
             Hold::Command => 2,
             Hold::Prompt => 3,
+            Hold::Scratchpad => 4,
         }
     }
     fn chord(self, chords: &Chords) -> &[u16] {
@@ -301,6 +331,17 @@ impl Hold {
             Hold::Ptt => &chords.ptt,
             Hold::Command => &chords.command,
             Hold::Prompt => &chords.prompt,
+            Hold::Scratchpad => &chords.scratchpad,
+        }
+    }
+    /// What a longer hold chord sends when it engages. Push-to-talk has none: it starts
+    /// through `PttPending` after its grace period.
+    fn down_message(self) -> Option<Message> {
+        match self {
+            Hold::Ptt => None,
+            Hold::Command => Some(Message::CommandDown),
+            Hold::Prompt => Some(Message::PromptDown),
+            Hold::Scratchpad => Some(Message::ScratchpadDown),
         }
     }
     fn up_message(self) -> Message {
@@ -308,6 +349,7 @@ impl Hold {
             Hold::Ptt => Message::PttReleased,
             Hold::Command => Message::CommandUp,
             Hold::Prompt => Message::PromptUp,
+            Hold::Scratchpad => Message::ScratchpadUp,
         }
     }
 }
@@ -318,6 +360,9 @@ struct KeyState {
     last_real_ms: u64,
     /// Set when Spechy injected a key-up for this key while it is held.
     polluted_ms: Option<u64>,
+    /// Every key-down of this press was swallowed, so the system key state never
+    /// saw the key and reads "up" while the finger holds it (`Engine::swallow_hides_keys`).
+    hidden: bool,
 }
 
 /// What the outside world looks like for one decision.
@@ -363,12 +408,17 @@ struct Engine {
     win_engaged: bool,
     /// `delivered_ms` of the paste a manual Ctrl+V was already reported for.
     user_paste_for: u64,
+    /// A swallowed key never reaches the system key state: on Windows a key the
+    /// low-level hook swallows stays "up" for GetAsyncKeyState. Off on Linux,
+    /// where nothing can be swallowed and the kernel state sees every key.
+    swallow_hides_keys: bool,
 }
 
 impl Engine {
+    /// The tests model the Windows hook.
     #[cfg(test)]
     fn new(chords: Chords) -> Self {
-        Engine { chords, ..Engine::default() }
+        Engine { chords, swallow_hides_keys: true, ..Engine::default() }
     }
 
     fn held(&self, vk: u16) -> bool {
@@ -420,7 +470,15 @@ impl Engine {
             return Decision::default();
         }
         if is_down {
-            self.key_down(vk, env)
+            // Nothing of a new press has reached the system yet; a repeat stays
+            // hidden only while every key-down of the press was swallowed.
+            let unseen = self.down.get(&vk).is_none_or(|state| state.hidden);
+            let hides = self.swallow_hides_keys;
+            let d = self.key_down(vk, env);
+            if let Some(state) = self.down.get_mut(&vk) {
+                state.hidden = hides && unseen && d.swallow;
+            }
+            d
         } else {
             self.key_up(vk, env)
         }
@@ -428,7 +486,7 @@ impl Engine {
 
     fn key_down(&mut self, vk: u16, env: Env) -> Decision {
         let repeat = self.held(vk);
-        self.down.insert(vk, KeyState { last_real_ms: env.now_ms, polluted_ms: None });
+        self.down.insert(vk, KeyState { last_real_ms: env.now_ms, polluted_ms: None, hidden: false });
         if vk == VK_WIN_ANY && !repeat {
             self.win_engaged = false;
         }
@@ -512,8 +570,9 @@ impl Engine {
             }
         }
 
-        // Command and prompt: held like push-to-talk, longer chords.
-        for kind in [Hold::Command, Hold::Prompt] {
+        // Command, prompt and scratchpad: held like push-to-talk, longer chords. A
+        // push-to-talk press that grows into one of them is taken over (`PttAbsorbed`).
+        for kind in [Hold::Command, Hold::Prompt, Hold::Scratchpad] {
             let chord = kind.chord(&chords);
             if !chord.contains(&vk) {
                 continue;
@@ -531,7 +590,7 @@ impl Engine {
                 self.hold = Some(kind);
                 self.suppress_ptt = true;
                 self.bump();
-                d.messages.push(if kind == Hold::Command { Message::CommandDown } else { Message::PromptDown });
+                d.messages.extend(kind.down_message());
                 self.engage(vk, &mut d);
                 d.swallow = !is_modifier(vk);
                 return d;
@@ -624,13 +683,22 @@ impl Engine {
 
     /// Compare the tracked keys with the system key state and release every key
     /// the system says is up although no key-up arrived.
+    ///
+    /// A hidden key (swallowed, the X of Ctrl+Win+X) is never judged by the system
+    /// state: it reads "up" while held, the chord ended and X's next autorepeat
+    /// started it again. Its key-up always reaches the hook; should even that be
+    /// lost, the chord still ends through its other keys, and the hidden key goes
+    /// once no other key is held and it stayed silent for `HIDDEN_SILENCE_MS`.
     fn reconcile(&mut self, is_down: impl Fn(u16) -> bool, env: Env) -> Decision {
         let stale: Vec<u16> = self
             .down
             .iter()
             .filter(|(vk, state)| {
                 let polluted = state.polluted_ms.is_some_and(|at| env.now_ms.saturating_sub(at) < POLLUTION_MS);
-                !polluted && env.now_ms.saturating_sub(state.last_real_ms) >= RECONCILE_GRACE_MS && !is_down(**vk)
+                !state.hidden
+                    && !polluted
+                    && env.now_ms.saturating_sub(state.last_real_ms) >= RECONCILE_GRACE_MS
+                    && !is_down(**vk)
             })
             .map(|(vk, _)| *vk)
             .collect();
@@ -638,6 +706,18 @@ impl Engine {
         for vk in stale {
             let d = self.key_up(vk, env);
             merged.messages.extend(d.messages);
+        }
+        if self.down.values().all(|state| state.hidden) {
+            let orphans: Vec<u16> = self
+                .down
+                .iter()
+                .filter(|(_, state)| env.now_ms.saturating_sub(state.last_real_ms) >= HIDDEN_SILENCE_MS)
+                .map(|(vk, _)| *vk)
+                .collect();
+            for vk in orphans {
+                let d = self.key_up(vk, env);
+                merged.messages.extend(d.messages);
+            }
         }
         // Nothing to swallow and no Win press to mask: these keys are long up.
         merged
@@ -695,7 +775,8 @@ fn dispatch(messages: Vec<Message>) {
 
 #[cfg(windows)]
 thread_local! {
-    static ENGINE: std::cell::RefCell<Engine> = std::cell::RefCell::new(Engine::default());
+    static ENGINE: std::cell::RefCell<Engine> =
+        std::cell::RefCell::new(Engine { swallow_hides_keys: true, ..Engine::default() });
 }
 
 /// Run `f` on the hook thread's engine with fresh chords. Returns `None` when the
@@ -829,6 +910,8 @@ fn spawn_worker(on_event: impl Fn(HotkeyEvent) + Send + 'static) {
                 Message::CommandUp => on_event(HotkeyEvent::CommandUp),
                 Message::PromptDown => on_event(HotkeyEvent::PromptDown),
                 Message::PromptUp => on_event(HotkeyEvent::PromptUp),
+                Message::ScratchpadDown => on_event(HotkeyEvent::ScratchpadDown),
+                Message::ScratchpadUp => on_event(HotkeyEvent::ScratchpadUp),
                 Message::Escape => on_event(HotkeyEvent::Escape),
             }
         }
@@ -1202,15 +1285,11 @@ mod tests {
     const ESC: u16 = VK_ESCAPE_KEY;
     const Z: u16 = b'Z' as u16;
     const D: u16 = b'D' as u16;
+    const X: u16 = b'X' as u16;
 
+    /// The default chords from `model::Hotkeys`.
     fn engine() -> Engine {
-        Engine::new(Chords::from_config(&HotkeyConfig {
-            push_to_talk: "Ctrl+Win".into(),
-            hands_free: "Ctrl+Win+Space".into(),
-            command: "Ctrl+Win+Shift".into(),
-            prompt: "Ctrl+Win+Alt".into(),
-            paste_last: "Shift+Alt+Z".into(),
-        }))
+        Engine::new(Chords::from_config(&HotkeyConfig::from_settings(&crate::model::Hotkeys::default())))
     }
 
     /// Drives an engine with a clock that moves 20 ms per event.
@@ -1219,11 +1298,19 @@ mod tests {
         env: Env,
         messages: Vec<Message>,
         masks: usize,
+        /// What GetAsyncKeyState knows: only the events the hook let through.
+        system: std::collections::BTreeSet<u16>,
     }
 
     impl Rig {
         fn new() -> Self {
-            Rig { engine: engine(), env: Env { now_ms: 1000, ..Env::default() }, messages: Vec::new(), masks: 0 }
+            Rig {
+                engine: engine(),
+                env: Env { now_ms: 1000, ..Env::default() },
+                messages: Vec::new(),
+                masks: 0,
+                system: Default::default(),
+            }
         }
         fn event(&mut self, vk: u16, down: bool, ours: bool) -> Decision {
             self.env.now_ms += 20;
@@ -1232,7 +1319,28 @@ mod tests {
             if d.mask {
                 self.masks += 1;
             }
+            if !d.swallow {
+                if down {
+                    self.system.insert(vk);
+                } else {
+                    self.system.remove(&vk);
+                }
+            }
             d
+        }
+        /// Let `ms` pass with the hook thread's timer reconciling against `system`.
+        fn wait(&mut self, ms: u64) {
+            let end = self.env.now_ms + ms;
+            while self.env.now_ms < end {
+                self.env.now_ms = (self.env.now_ms + TICK_MS as u64).min(end);
+                let system = self.system.clone();
+                let d = self.engine.reconcile(|vk| system.contains(&vk), self.env);
+                self.messages.extend(d.messages);
+            }
+        }
+        /// A key-up that never reached the hook (secure desktop, a hook gap).
+        fn lost_up(&mut self, vk: u16) {
+            self.system.remove(&vk);
         }
         fn down(&mut self, vk: u16) -> Decision {
             self.event(vk, true, false)
@@ -1257,6 +1365,8 @@ mod tests {
                     Message::CommandUp => "command-up",
                     Message::PromptDown => "prompt",
                     Message::PromptUp => "prompt-up",
+                    Message::ScratchpadDown => "scratchpad",
+                    Message::ScratchpadUp => "scratchpad-up",
                     Message::Escape => "escape",
                     Message::Typed => "typed",
                     Message::UserPaste => "user-paste",
@@ -1618,6 +1728,309 @@ mod tests {
     }
 
     #[test]
+    fn scratchpad_takes_over_a_push_to_talk_press() {
+        // Ctrl+Win first (push-to-talk may already record), X a moment later: the running
+        // press becomes a scratchpad dictation instead of being stopped and restarted.
+        let mut rig = Rig::new();
+        rig.down(CTRL);
+        rig.down(WIN);
+        let x = rig.down(X);
+        assert!(x.swallow, "the letter never reaches the focused app");
+        assert!(x.mask, "Win is held: the Start menu stays shut");
+        assert_eq!(rig.names(), vec!["ptt", "absorbed", "scratchpad"]);
+        assert_eq!(rig.engine.hold, Some(Hold::Scratchpad));
+        assert_ne!(Hold::Scratchpad.code(), 0, "the watchdog sees the chord as held");
+        for _ in 0..5 {
+            assert!(rig.down(X).swallow, "autorepeat stays swallowed");
+        }
+        assert!(rig.take().is_empty(), "autorepeat starts nothing");
+        assert!(rig.up(X).swallow);
+        assert_eq!(rig.names(), vec!["scratchpad-up"]);
+        assert!(rig.up(WIN).mask);
+        rig.up(CTRL);
+        assert!(rig.take().is_empty(), "push-to-talk stays suppressed until the chord is free");
+    }
+
+    #[test]
+    fn scratchpad_inside_the_grace_drops_the_pending_push_to_talk() {
+        let mut rig = Rig::new();
+        rig.down(CTRL);
+        rig.down(WIN);
+        let generation = match rig.take()[..] {
+            [Message::PttPending(g)] => g,
+            ref other => panic!("unexpected {other:?}"),
+        };
+        rig.down(X);
+        assert_ne!(rig.engine.ptt_generation, generation, "push-to-talk never starts on its own");
+        assert_eq!(rig.names(), vec!["absorbed", "scratchpad"]);
+    }
+
+    #[test]
+    fn scratchpad_ends_once_in_every_release_order() {
+        for order in [[CTRL, X, WIN], [WIN, CTRL, X], [X, WIN, CTRL], [X, CTRL, WIN]] {
+            let mut rig = Rig::new();
+            rig.down(CTRL);
+            rig.down(WIN);
+            rig.down(X);
+            rig.take();
+            for vk in order {
+                let d = rig.up(vk);
+                if vk == WIN {
+                    assert!(d.mask && !d.swallow, "{order:?}: the Win release is masked, never swallowed");
+                }
+            }
+            assert_eq!(rig.names(), vec!["scratchpad-up"], "{order:?}");
+            assert!(rig.engine.hold.is_none() && rig.engine.down.is_empty());
+            // A bare Win tap afterwards opens the Start menu again.
+            assert_eq!(rig.down(WIN), Decision::default());
+            assert_eq!(rig.up(WIN), Decision::default());
+        }
+    }
+
+    #[test]
+    fn scratchpad_pressed_letter_first() {
+        let mut rig = Rig::new();
+        assert!(!rig.down(X).swallow, "a lone X is typing");
+        rig.down(CTRL);
+        rig.down(WIN);
+        assert_eq!(rig.names(), vec!["scratchpad"]);
+        assert!(rig.down(X).swallow, "from now on the letter is ours");
+        rig.up(WIN);
+        assert_eq!(rig.names(), vec!["scratchpad-up"]);
+    }
+
+    #[test]
+    fn during_hands_free_the_scratchpad_chord_only_submits() {
+        // Ctrl+Win already ends a running hands-free dictation; the X must not start a
+        // second dictation in the same press.
+        let mut rig = Rig::new();
+        rig.env.active = true;
+        rig.env.hands_free_running = true;
+        rig.down(CTRL);
+        rig.down(WIN);
+        rig.down(X);
+        assert_eq!(rig.names(), vec!["submit"]);
+        rig.up(X);
+        rig.up(WIN);
+        rig.up(CTRL);
+        assert!(rig.take().is_empty());
+    }
+
+    /// Remo's keyboard (from the log): the first autorepeat comes 820 ms after the press.
+    const REPEAT_DELAY_MS: u64 = 820;
+
+    /// Keeps `key` held through its repeat delay and 30 autorepeats while the timer reconciles.
+    fn keep_holding(rig: &mut Rig, key: u16) {
+        rig.wait(REPEAT_DELAY_MS);
+        for _ in 0..30 {
+            assert!(rig.down(key).swallow, "an autorepeat never reaches the focused app");
+            rig.wait(13); // with the 20 ms of the event: one repeat every 33 ms
+        }
+    }
+
+    /// What one held Ctrl+Win+X sent, phase by phase.
+    struct HeldChord {
+        pressed: Vec<&'static str>,
+        held: Vec<&'static str>,
+        /// Start-menu masks sent while only X repeated.
+        held_masks: usize,
+        released: Vec<&'static str>,
+    }
+
+    /// Ctrl+Win+X pressed by `press`, held with autorepeat, then X released first.
+    fn hold_scratchpad(rig: &mut Rig, press: fn(&mut Rig)) -> HeldChord {
+        press(rig);
+        let pressed = rig.names();
+        let masks = rig.masks;
+        keep_holding(rig, X);
+        let held = rig.names();
+        let held_masks = rig.masks - masks;
+        assert_eq!(rig.engine.hold, Some(Hold::Scratchpad), "the watchdog keeps seeing the chord");
+        assert!(rig.up(X).swallow);
+        let released = rig.names();
+        assert!(rig.up(WIN).mask);
+        rig.up(CTRL);
+        rig.wait(HIDDEN_SILENCE_MS + 500);
+        assert!(rig.take().is_empty(), "releasing the modifiers sends nothing more");
+        assert!(rig.engine.down.is_empty() && rig.engine.hold.is_none());
+        HeldChord { pressed, held, held_masks, released }
+    }
+
+    /// Presses `chord` in order, holds its last key with autorepeat, releases backwards.
+    fn hold_latch(rig: &mut Rig, chord: [u16; 3]) -> Vec<&'static str> {
+        for vk in chord {
+            rig.down(vk);
+        }
+        keep_holding(rig, chord[2]);
+        for vk in chord.into_iter().rev() {
+            rig.up(vk);
+        }
+        rig.wait(HIDDEN_SILENCE_MS + 500);
+        assert!(rig.engine.down.is_empty());
+        rig.names()
+    }
+
+    #[test]
+    fn a_held_scratchpad_chord_survives_the_reconcile() {
+        // Log: ScratchpadDown, ScratchpadUp 0.3 to 0.5 s later with all three keys still
+        // held, ScratchpadDown again on X's first autorepeat (start, stop, start sounds).
+        // The hook swallows X, so GetAsyncKeyState never sees it and reads "up".
+        let presses: [(&str, fn(&mut Rig), &[&str]); 3] = [
+            (
+                "X inside the push-to-talk grace",
+                |r| {
+                    r.down(CTRL);
+                    r.down(WIN);
+                    r.down(X);
+                },
+                &["ptt", "absorbed", "scratchpad"],
+            ),
+            (
+                "X while push-to-talk already records",
+                |r| {
+                    r.down(CTRL);
+                    r.down(WIN);
+                    r.wait(200);
+                    r.down(X);
+                },
+                &["ptt", "absorbed", "scratchpad"],
+            ),
+            (
+                "X first, no push-to-talk",
+                |r| {
+                    r.down(X);
+                    r.down(CTRL);
+                    r.down(WIN);
+                },
+                &["scratchpad"],
+            ),
+        ];
+        for (case, press, expected) in presses {
+            let mut rig = Rig::new();
+            let chord = hold_scratchpad(&mut rig, press);
+            assert_eq!(chord.pressed, expected, "{case}");
+            assert!(chord.held.is_empty(), "{case}: reconcile and autorepeat send nothing, got {:?}", chord.held);
+            assert_eq!(chord.held_masks, 0, "{case}: an autorepeat sends no mask");
+            assert_eq!(chord.released, ["scratchpad-up"], "{case}: X's real key-up ends it once");
+        }
+    }
+
+    #[test]
+    fn the_rig_reproduces_the_logged_restart_when_swallowed_keys_are_judged() {
+        // The engine before the fix judged a swallowed key by the system state like any
+        // other key: this is the log. Hands-free and paste-last fired twice the same way.
+        let mut rig = Rig::new();
+        rig.engine.swallow_hides_keys = false;
+        let chord = hold_scratchpad(&mut rig, |r| {
+            r.down(CTRL);
+            r.down(WIN);
+            r.down(X);
+        });
+        assert_eq!(chord.pressed, ["ptt", "absorbed", "scratchpad"]);
+        assert_eq!(chord.held, ["scratchpad-up", "scratchpad"], "start, stop, start");
+        assert_eq!(chord.released, ["scratchpad-up"]);
+        let latches = [
+            ([CTRL, WIN, SPACE], &["ptt", "absorbed", "hands-free", "hands-free"][..]),
+            ([SHIFT, ALT, Z], &["paste", "paste"][..]),
+        ];
+        for (keys, expected) in latches {
+            let mut rig = Rig::new();
+            rig.engine.swallow_hides_keys = false;
+            assert_eq!(hold_latch(&mut rig, keys), expected);
+        }
+    }
+
+    #[test]
+    fn held_latch_chords_fire_once_through_the_reconcile() {
+        // Hands-free and paste-last swallow their main key as well: held past the repeat
+        // delay, the autorepeat stays swallowed and fires nothing.
+        let latches = [([CTRL, WIN, SPACE], &["ptt", "absorbed", "hands-free"][..]), ([SHIFT, ALT, Z], &["paste"][..])];
+        for (keys, expected) in latches {
+            let mut rig = Rig::new();
+            assert_eq!(hold_latch(&mut rig, keys), expected, "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn reconcile_ends_a_scratchpad_chord_through_its_modifiers() {
+        // X's key-up was lost (secure desktop, a hook gap). X was swallowed, the system
+        // state knows nothing about it: only Ctrl and Win can tell that the chord is over.
+        for first in [CTRL, WIN] {
+            let other = if first == CTRL { WIN } else { CTRL };
+            for first_lost in [true, false] {
+                let case = format!("{first:#x} released first, its key-up lost: {first_lost}");
+                let mut rig = Rig::new();
+                rig.down(CTRL);
+                rig.down(WIN);
+                rig.down(X);
+                rig.take();
+                rig.lost_up(X);
+                rig.wait(3000);
+                assert!(rig.take().is_empty(), "{case}: X alone proves nothing");
+                assert_eq!(rig.engine.hold, Some(Hold::Scratchpad), "{case}");
+                if first_lost {
+                    rig.lost_up(first);
+                    rig.wait(TICK_MS as u64);
+                } else {
+                    rig.up(first);
+                }
+                assert_eq!(rig.names(), ["scratchpad-up"], "{case}");
+                rig.wait(3000);
+                rig.up(other);
+                rig.wait(HIDDEN_SILENCE_MS + 500);
+                assert!(rig.take().is_empty(), "{case}: the chord ends exactly once");
+                // X must not stick, or the next Ctrl+Win would be a scratchpad dictation.
+                assert!(rig.engine.down.is_empty(), "{case}");
+                rig.down(CTRL);
+                rig.down(WIN);
+                assert_eq!(rig.names(), ["ptt"], "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_swallowing_the_reconcile_judges_every_key() {
+        // Linux: evdev cannot swallow, the kernel state sees X like any other key, so the
+        // reconcile keeps judging it as before and a lost X key-up ends the chord.
+        let mut rig = Rig::new();
+        rig.engine.swallow_hides_keys = false;
+        for vk in [CTRL, WIN, X] {
+            rig.down(vk);
+            rig.system.insert(vk);
+        }
+        assert_eq!(rig.names(), ["ptt", "absorbed", "scratchpad"]);
+        keep_holding(&mut rig, X);
+        assert!(rig.take().is_empty());
+        assert!(rig.engine.down.values().all(|state| !state.hidden));
+        rig.lost_up(X);
+        rig.wait(2 * TICK_MS as u64);
+        assert_eq!(rig.names(), ["scratchpad-up"]);
+    }
+
+    #[test]
+    fn the_default_chords_are_all_different_and_the_scratchpad_one_is_ctrl_win_x() {
+        let keys = crate::model::Hotkeys::default();
+        assert_eq!(parse_chord(&keys.scratchpad).unwrap(), vec![CTRL, WIN, X]);
+        let sets: Vec<std::collections::BTreeSet<u16>> =
+            [&keys.push_to_talk, &keys.hands_free, &keys.command, &keys.prompt, &keys.paste_last, &keys.scratchpad]
+                .iter()
+                .map(|chord| parse_chord(chord).unwrap().into_iter().collect())
+                .collect();
+        for (i, a) in sets.iter().enumerate() {
+            for b in &sets[i + 1..] {
+                assert_ne!(a, b, "two default chords are the same");
+            }
+        }
+        // Only push-to-talk is inside it (that press is taken over); no other chord's
+        // extra key, so no chord can complete on the way to another.
+        let scratch = &sets[5];
+        for other in &sets[1..5] {
+            assert!(!other.is_subset(scratch) && !scratch.is_subset(other), "{other:?} overlaps {scratch:?}");
+        }
+        assert!(sets[0].is_subset(scratch));
+    }
+
+    #[test]
     fn a_windows_shortcut_cancels_a_pending_push_to_talk() {
         let mut rig = Rig::new();
         rig.down(CTRL);
@@ -1748,6 +2161,7 @@ mod tests {
     fn parse_chord_folds_sides_and_rejects_junk() {
         assert_eq!(parse_chord("Ctrl+Win+Space").unwrap(), vec![CTRL, WIN, SPACE]);
         assert_eq!(parse_chord("Strg+Alt+F4").unwrap(), vec![CTRL, ALT, 0x73]);
+        assert_eq!(parse_chord("ctrl + win + x").unwrap(), vec![CTRL, WIN, X]);
         assert!(parse_chord("Ctrl+Nope").is_err());
         assert!(parse_chord("").is_err());
         assert_eq!(canonical(0xA3), CTRL);

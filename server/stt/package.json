@@ -1,0 +1,20 @@
+{
+  "name": "spechy-stt",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Personal OpenAI-compatible transcription and cleanup endpoint for Spechy on Cloudflare Workers AI (free daily allocation, stores nothing)",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.8.4",
+    "@cloudflare/workers-types": "^5.20261118.1",
+    "typescript": "~5.9",
+    "vitest": "^5.1.0",
+    "wrangler": "^4.164.0"
+  }
+}
