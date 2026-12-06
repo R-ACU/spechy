@@ -5,6 +5,7 @@ mod vosk;
 pub mod audio;
 pub mod autostart;
 pub mod chain;
+pub mod cloudflare;
 pub mod close_hint;
 pub mod commands;
 pub mod db;
@@ -76,6 +77,7 @@ pub fn run() {
             commands::list_microphones,
             commands::test_provider,
             commands::list_models,
+            commands::test_cloudflare,
             commands::local_hardware,
             commands::list_local_models,
             commands::download_local_model,
@@ -88,6 +90,7 @@ pub fn run() {
             commands::install_local_server,
             commands::start_local_server,
             commands::stop_local_server,
+            commands::probe_server,
             commands::get_app_version,
             commands::check_for_updates,
             commands::download_update,

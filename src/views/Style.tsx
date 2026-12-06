@@ -42,10 +42,10 @@ export default function Style() {
         <h1 className="page-title">Style</h1>
       </div>
 
-      {!settings.providers.polishEnabled && (
-        <p className="muted sty-sub" role="status">Style rules are inactive while AI cleanup is off. Enable it in Settings to apply your tone and instructions.</p>
+      {settings.providers.polishLevel === "off" && (
+        <p className="muted sty-sub" role="status">Style rules are inactive while cleanup is off. Pick a cleanup level in Settings to apply your tone and instructions.</p>
       )}
-      {settings.providers.polishEnabled && !cleanupReady && (
+      {settings.providers.polishLevel !== "off" && !cleanupReady && (
         <p className="muted sty-sub" role="status">Style rules need a configured cleanup provider. Add its model and connection details in Settings.</p>
       )}
 

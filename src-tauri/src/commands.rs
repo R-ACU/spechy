@@ -160,6 +160,12 @@ pub fn test_provider(provider: String, api_key: String) -> Result<String, String
     crate::stt::test_key(&provider, &api_key)
 }
 
+/// Check a Cloudflare account ID and API token as typed, before they are saved.
+#[tauri::command]
+pub fn test_cloudflare(account_id: String, api_key: String) -> Result<String, String> {
+    crate::cloudflare::test(crate::cloudflare::API_BASE, &account_id, &api_key)
+}
+
 /// Models a provider offers, for the settings model picker. Cached for 10 minutes
 /// unless `refresh` is true.
 #[tauri::command]
@@ -269,6 +275,15 @@ pub async fn start_local_server(model_id: String, port: u16) -> Result<LocalServ
 #[tauri::command]
 pub fn stop_local_server() -> LocalServerStatus {
     crate::local_server::stop()
+}
+
+/// Whether a server answers at `url` (about a second at most): the status of a custom
+/// server in Settings > Providers. Off the UI thread, no model call.
+#[tauri::command]
+pub async fn probe_server(url: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || crate::stt::server_answers(&url))
+        .await
+        .unwrap_or(false)
 }
 
 #[tauri::command]

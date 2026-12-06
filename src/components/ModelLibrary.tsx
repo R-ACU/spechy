@@ -455,7 +455,7 @@ export function ModelLibrary({ onClose, onUse }: { onClose: () => void; onUse: (
   const servedId = server?.running ? server.modelId : null;
 
   return (
-    <Dialog title="Local model library" onClose={onClose} width={780} className="mlib-backdrop">
+    <Dialog title="Local model library" onClose={onClose} width={780} className="mlib-backdrop" portal>
       <div className="mlib">
         <ServerPanel
           status={server}

@@ -53,8 +53,24 @@ const PARTIAL_INTERVAL: Duration = Duration::from_millis(3500);
 /// The live transcript only sends the last this many seconds of audio: a long
 /// push-to-talk or a full hands-free minute used to go out whole every tick.
 const LIVE_WINDOW_SECS: u32 = 20;
-/// Hands-free recordings are cut into segments of this length.
+/// Every recording (hands-free and held) is cut into segments of this length while
+/// it runs, so a long dictation is mostly transcribed by the time it ends.
 const SEGMENT_SECS: u64 = 60;
+/// Segment length when the main transcriber is a whisper.cpp server: it always
+/// computes a full 30 s window on the CPU, so longer segments only cost time.
+const LOCAL_SEGMENT_SECS: u64 = 30;
+/// How long the finish step waits for a segment that is still being transcribed
+/// in the background before it sends that audio itself.
+const SEGMENT_WAIT: Duration = Duration::from_secs(300);
+/// Before a part goes to the transcriber, audio longer than `PIECE_SPLIT_ABOVE_SECS`
+/// is cut into pieces of at most `PIECE_SECS` (failed dictations kept from before the
+/// segment loop ran for held dictations, or a segment that came out long: whole, it
+/// outlasted a local CPU server's timeout or Groq's 25 MB limit). The slack keeps a
+/// segment that ran a few ms over its minute in one piece.
+const PIECE_SECS: usize = 60;
+const PIECE_SPLIT_ABOVE_SECS: usize = 62;
+/// The cut between two pieces lands at the quietest spot in their last seconds.
+const PIECE_CUT_SEARCH_SECS: usize = 10;
 /// How long an error stays on the pill.
 const ERROR_HOLD: Duration = Duration::from_millis(2500);
 /// A failure the user can retry stays clickable on the pill a little longer.
@@ -106,7 +122,7 @@ struct PipelineState {
     target_title: String,
     /// Selection captured at the start of a command dictation.
     selection: String,
-    /// Closed hands-free segments: their text, or their audio when the
+    /// Closed segments: their text, or their audio when the
     /// transcription failed (retried when the dictation is finished).
     parts: Vec<Part>,
     /// Live-transcript text of each closed segment at the moment it was cut,
@@ -457,7 +473,8 @@ fn convert_to_hands_free() {
     log::info!("push-to-talk press became hands-free");
     crate::hotkey::set_hands_free_running(true);
     emit_state(&state());
-    spawn_segment_loop(generation);
+    // The held press already runs its segment loop; this only starts one if not.
+    spawn_segment_loop(generation, segment_secs(&crate::settings::current().providers));
 }
 
 fn spawn_hold_watchdog(generation: u64) {
@@ -598,9 +615,10 @@ fn start_inner(mode: DictationMode) -> Result<(), String> {
     if settings.live_transcript && mode != DictationMode::Command {
         spawn_partial_loop(generation);
     }
-    if mode == DictationMode::HandsFree {
-        spawn_segment_loop(generation);
-    }
+    // Held dictations too: a long push-to-talk is transcribed while it is spoken,
+    // and after the release only the last piece is left. A dictation shorter than
+    // one segment is never cut and goes out as one request like before.
+    spawn_segment_loop(generation, segment_secs(&settings.providers));
     Ok(())
 }
 
@@ -681,12 +699,39 @@ fn spawn_partial_loop(generation: u64) {
     });
 }
 
-/// Hands-free: close a segment every minute so no single request gets too large.
+/// Segment length for a dictation: whisper.cpp (the library's `local` server or a
+/// custom server speaking the whisper.cpp API) gets 30 s, everything else 60 s.
+fn segment_secs(providers: &crate::model::Providers) -> u64 {
+    let whisper_cpp = match providers.stt_provider.as_str() {
+        "local" => true,
+        "custom" => providers.custom_stt_api == "whisper_cpp",
+        _ => false,
+    };
+    if whisper_cpp { LOCAL_SEGMENT_SECS } else { SEGMENT_SECS }
+}
+
+/// Generation whose segment loop is running: a push-to-talk that turns into
+/// hands-free keeps its loop instead of starting a second one.
+static SEGMENT_LOOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// True for the first call per generation only.
+fn claim_segment_loop(generation: u64) -> bool {
+    SEGMENT_LOOP.swap(generation, Ordering::SeqCst) != generation
+}
+
+/// Close a segment every `secs` while the dictation records, so no single
+/// request gets too large and a long dictation is transcribed while it is spoken.
 /// The microphone keeps running: the recorder hands out everything up to a
 /// quiet spot and keeps the rest, so no word falls into a gap between segments.
-fn spawn_segment_loop(generation: u64) {
+/// Cuts happen on a fixed clock; a worker thread transcribes them in order.
+fn spawn_segment_loop(generation: u64, secs: u64) {
+    if !claim_segment_loop(generation) {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
+    std::thread::spawn(move || transcribe_segments(generation, rx, crate::settings::current));
     std::thread::spawn(move || loop {
-        for _ in 0..SEGMENT_SECS {
+        for _ in 0..secs {
             std::thread::sleep(Duration::from_secs(1));
             let s = lock();
             if s.generation != generation || !matches!(s.public.phase, Phase::Recording) {
@@ -694,7 +739,8 @@ fn spawn_segment_loop(generation: u64) {
             }
         }
         // Cut and file the segment under one lock: a stop right after finds the
-        // audio in `parts` and transcribes it itself, nothing is lost.
+        // audio in `parts`, and its slot tells the finish step to wait for the
+        // transcript already on its way. Nothing is lost and nothing sent twice.
         let (wav, index) = {
             let mut s = lock();
             if s.generation != generation || !matches!(s.public.phase, Phase::Recording) {
@@ -708,29 +754,123 @@ fn spawn_segment_loop(generation: u64) {
             let preview = std::mem::take(&mut s.live_tail);
             s.previews.resize(index, String::new());
             s.previews.push(preview);
+            open_segment(generation, index);
             (wav, index)
         };
+        log::info!("dictation {generation}: segment {} cut after {secs} s", index + 1);
+        if tx.send((index, wav)).is_err() {
+            return;
+        }
+    });
+}
 
-        let settings = crate::settings::current();
+/// Transcribes the cut segments of one dictation in spoken order. Each gets the
+/// text of the segments before it as context, and each result lands in its slot
+/// (for the finish step) and, while the dictation still records, in `parts`.
+fn transcribe_segments(
+    generation: u64,
+    segments: std::sync::mpsc::Receiver<(usize, Vec<u8>)>,
+    settings: impl Fn() -> crate::model::Settings,
+) {
+    let mut texts: Vec<String> = Vec::new();
+    for (index, wav) in segments {
+        // Closes the slot even if the transcription panics: the finish step never hangs.
+        let mut slot = SlotGuard { generation, index, result: None };
+        if is_cancelled(generation) {
+            slot.result = Some(Err("cancelled".into()));
+            continue;
+        }
+        let settings = settings();
         let dictionary = crate::db::list_dictionary().unwrap_or_default();
         let vocabulary = vocabulary_for(&dictionary, generation);
-        // The text before this segment helps the transcriber across the cut.
-        let context = {
-            let s = lock();
-            joined_text(&s.parts[..index.min(s.parts.len())])
-        };
-        match transcribe_part(&wav, &settings, &vocabulary, &context) {
+        let context = texts.iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+        let result = transcribe_part(&wav, &settings, &vocabulary, &context);
+        match &result {
             Ok(text) => {
-                let mut s = lock();
-                if s.generation == generation && matches!(s.parts.get(index), Some(Part::Audio(_))) {
-                    s.parts[index] = Part::Text(text);
+                texts.push(text.clone());
+                if let Some(mut s) = STATE.get().and_then(|m| m.lock().ok()) {
+                    if s.generation == generation && matches!(s.parts.get(index), Some(Part::Audio(_))) {
+                        s.parts[index] = Part::Text(text.clone());
+                    }
                 }
             }
             // The audio stays: the finish step tries it again, and a failure
             // there makes the whole dictation retryable.
-            Err(e) => log::warn!("a hands-free segment could not be transcribed yet: {e}"),
+            Err(e) => log::warn!("a segment could not be transcribed yet: {e}"),
         }
-    });
+        slot.result = Some(result);
+    }
+}
+
+/// A segment that is cut and on its way to the transcriber, or done.
+struct SegmentSlot {
+    generation: u64,
+    index: usize,
+    result: Option<Result<String, String>>,
+}
+
+static SEGMENT_SLOTS: Mutex<Vec<SegmentSlot>> = Mutex::new(Vec::new());
+static SEGMENT_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+fn open_segment(generation: u64, index: usize) {
+    let mut slots = SEGMENT_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    slots.push(SegmentSlot { generation, index, result: None });
+    // Dictations that were cancelled never collect their slots.
+    let len = slots.len();
+    if len > 64 {
+        slots.drain(..len - 64);
+    }
+}
+
+fn close_segment(generation: u64, index: usize, result: Result<String, String>) {
+    let mut slots = SEGMENT_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = slots.iter_mut().find(|s| s.generation == generation && s.index == index) {
+        slot.result = Some(result);
+    }
+    SEGMENT_DONE.notify_all();
+}
+
+struct SlotGuard {
+    generation: u64,
+    index: usize,
+    result: Option<Result<String, String>>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or_else(|| Err("the segment worker stopped".into()));
+        close_segment(self.generation, self.index, result);
+    }
+}
+
+/// Take over the background transcripts of a dictation's segments: every part
+/// that is still audio but whose segment is on its way waits for it (at most
+/// `wait`) and becomes its text. A failed or late segment stays audio and is
+/// sent again by `transcribe_parts`. Forgets the dictation's slots afterwards.
+fn adopt_segments(generation: u64, parts: &mut [Part], wait: Duration) {
+    let deadline = Instant::now() + wait;
+    let mut slots = SEGMENT_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    for (index, part) in parts.iter_mut().enumerate() {
+        if !matches!(part, Part::Audio(_)) {
+            continue;
+        }
+        loop {
+            let Some(slot) = slots.iter().find(|s| s.generation == generation && s.index == index) else { break };
+            if let Some(result) = &slot.result {
+                if let Ok(text) = result {
+                    *part = Part::Text(text.clone());
+                }
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                log::warn!("segment {} of dictation {generation} took too long, sending it again", index + 1);
+                break;
+            }
+            slots = SEGMENT_DONE.wait_timeout(slots, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+    slots.retain(|s| s.generation != generation);
 }
 
 /// `context` is the text spoken right before this audio (earlier segments): it
@@ -780,13 +920,53 @@ fn transcribe_part(
     Ok(strip_artifacts(text.trim(), suspicious))
 }
 
+/// Cut one recorded part into pieces the transcriber can take (see `PIECE_SECS`).
+/// A part up to `PIECE_SPLIT_ABOVE_SECS` comes back as the very same bytes.
+fn split_long_audio(wav: Vec<u8>) -> Vec<Vec<u8>> {
+    let rate = crate::audio::TARGET_RATE as usize;
+    let whole_up_to = PIECE_SPLIT_ABOVE_SECS * rate;
+    // 16 bit mono: two bytes per sample, so a short part is never even decoded.
+    if wav.len() <= 44 + whole_up_to * 2 {
+        return vec![wav];
+    }
+    let samples = crate::audio::decode_wav(&wav);
+    if samples.len() <= whole_up_to {
+        return vec![wav];
+    }
+    crate::audio::piece_ranges(&samples, PIECE_SECS * rate, whole_up_to, PIECE_CUT_SEARCH_SECS * rate)
+        .into_iter()
+        .map(|range| crate::audio::encode_wav(&samples[range]))
+        .collect()
+}
+
+/// Replace every overlong audio part by its pieces, in spoken order. Runs on
+/// every transcription of stored parts, so a long recording that failed before
+/// this split existed also goes out in pieces on its retry.
+fn split_long_parts(parts: &mut Vec<Part>) {
+    if !parts.iter().any(|part| matches!(part, Part::Audio(wav) if wav.len() > 44 + PIECE_SPLIT_ABOVE_SECS * crate::audio::TARGET_RATE as usize * 2)) {
+        return;
+    }
+    let mut split = Vec::with_capacity(parts.len() + 4);
+    for part in parts.drain(..) {
+        match part {
+            Part::Audio(wav) => split.extend(split_long_audio(wav).into_iter().map(Part::Audio)),
+            text => split.push(text),
+        }
+    }
+    *parts = split;
+}
+
 /// Transcribes every part that is still audio, in place, so a failure halfway
-/// keeps the progress. Returns the full raw text once nothing is left.
+/// keeps the progress. Long parts are first cut into pieces (`split_long_parts`);
+/// each piece gets the text before it as context, and a failure keeps the pieces
+/// already transcribed as text, so a retry only sends the rest.
+/// Returns the full raw text once nothing is left.
 fn transcribe_parts(
-    parts: &mut [Part],
+    parts: &mut Vec<Part>,
     settings: &crate::model::Settings,
     vocabulary: &Vocabulary,
 ) -> Result<String, String> {
+    split_long_parts(parts);
     for index in 0..parts.len() {
         if let Part::Audio(wav) = &parts[index] {
             let context = joined_text(&parts[..index]);
@@ -1155,6 +1335,9 @@ fn finish(
     if wav.len() > 1024 {
         parts.push(Part::Audio(wav));
     }
+    // Segments cut while recording may still be on their way: wait for them
+    // instead of sending the same audio twice.
+    adopt_segments(generation, &mut parts, SEGMENT_WAIT);
     let raw = match transcribe_parts(&mut parts, &settings, &vocabulary) {
         Ok(raw) => raw,
         Err(error) => {
@@ -1743,23 +1926,38 @@ mod tests {
         settings
     }
 
+    /// The next complete upload (a POST whose multipart body ends with the closing
+    /// boundary) on a test server. Anything else is dropped without an answer:
+    /// tools on the machine (Zeron's port detection) send "HEAD /" to every new
+    /// localhost port, and such a probe once used up a scripted answer, so the
+    /// real upload behind it was refused and the test failed now and then.
+    fn accept_upload(listener: &std::net::TcpListener) -> Option<(std::net::TcpStream, Vec<u8>)> {
+        for _ in 0..50 {
+            let Ok((mut stream, _)) = listener.accept() else { continue };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buffer = [0u8; 65536];
+            let mut request = Vec::new();
+            loop {
+                let n = stream.read(&mut buffer).unwrap_or(0);
+                request.extend_from_slice(&buffer[..n]);
+                if n == 0 || request.ends_with(b"--\r\n") || (request.len() >= 5 && !request.starts_with(b"POST ")) {
+                    break;
+                }
+            }
+            if request.starts_with(b"POST ") && request.ends_with(b"--\r\n") {
+                return Some((stream, request));
+            }
+        }
+        None
+    }
+
     /// Answers every request with one transcript, like an OpenAI-compatible server.
     fn fake_server(transcript: &'static str, requests: usize) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            for stream in listener.incoming().take(requests) {
-                let mut stream = stream.unwrap();
-                let mut buffer = [0u8; 65536];
-                let mut request = Vec::new();
-                // Read until the multipart body is complete (it ends with the closing boundary).
-                loop {
-                    let n = stream.read(&mut buffer).unwrap_or(0);
-                    request.extend_from_slice(&buffer[..n]);
-                    if n == 0 || request.ends_with(b"--\r\n") {
-                        break;
-                    }
-                }
+            for _ in 0..requests {
+                let Some((mut stream, _request)) = accept_upload(&listener) else { return };
                 let body = format!("{{\"text\":\"{transcript}\"}}");
                 let _ = write!(
                     stream,
@@ -1940,17 +2138,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (seen_tx, seen_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            if let Some(Ok(mut stream)) = listener.incoming().next() {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let mut buffer = [0u8; 65536];
-                let mut request = Vec::new();
-                loop {
-                    let n = stream.read(&mut buffer).unwrap_or(0);
-                    request.extend_from_slice(&buffer[..n]);
-                    if n == 0 || request.ends_with(b"--\r\n") {
-                        break;
-                    }
-                }
+            if let Some((mut stream, request)) = accept_upload(&listener) {
                 let _ = seen_tx.send(String::from_utf8_lossy(&request).to_string());
                 let body = "{\"text\":\"zweiter Teil\"}";
                 let _ = write!(
@@ -1966,5 +2154,223 @@ mod tests {
         assert_eq!(raw, "Der Kunde heisst Giovanni. zweiter Teil");
         let request = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(request.contains("Giovanni"), "the earlier text was not sent as prompt context");
+    }
+
+    /// Answers request after request from a script (status, transcript) and hands
+    /// every request it saw to the test.
+    fn scripted_server(script: Vec<(u16, &'static str)>) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, transcript) in script {
+                let Some((mut stream, request)) = accept_upload(&listener) else { return };
+                // Only the text fields matter to the tests, not the audio bytes.
+                let text: String = String::from_utf8_lossy(&request).chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
+                let _ = seen_tx.send(text);
+                let body = if status == 200 { format!("{{\"text\":\"{transcript}\"}}") } else { "{}".to_string() };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (format!("http://{address}/v1"), seen_rx)
+    }
+
+    /// Seconds of loud audio as one recorded part.
+    fn loud_wav_secs(secs: usize) -> Vec<u8> {
+        crate::audio::encode_wav(&vec![16_000; secs * crate::audio::TARGET_RATE as usize])
+    }
+
+    fn no_vocabulary() -> Vocabulary {
+        Vocabulary { words: Vec::new(), short: Vec::new() }
+    }
+
+    #[test]
+    fn a_long_part_is_cut_into_pieces_without_losing_a_sample() {
+        let rate = crate::audio::TARGET_RATE as usize;
+        let mut samples: Vec<i16> = (0..200 * rate).map(|i| if i % 7 == 0 { 0 } else { 12_000 }).collect();
+        samples[57 * rate..57 * rate + rate / 2].iter_mut().for_each(|s| *s = 0);
+        let wav = crate::audio::encode_wav(&samples);
+        let pieces = split_long_audio(wav);
+        assert!(pieces.len() >= 4);
+        let decoded: Vec<Vec<i16>> = pieces.iter().map(|p| crate::audio::decode_wav(p)).collect();
+        for piece in &decoded[..decoded.len() - 1] {
+            assert!(piece.len() <= PIECE_SECS * rate);
+        }
+        assert!(decoded.last().unwrap().len() <= PIECE_SPLIT_ABOVE_SECS * rate);
+        // The first cut lands in the pause.
+        assert!(decoded[0].len() > 57 * rate && decoded[0].len() < 57 * rate + rate / 2);
+        assert_eq!(decoded.concat(), samples);
+    }
+
+    #[test]
+    fn a_part_up_to_a_minute_stays_the_very_same_bytes() {
+        for secs in [1, 60, 62] {
+            let wav = loud_wav_secs(secs);
+            assert_eq!(split_long_audio(wav.clone()), vec![wav.clone()]);
+            let mut parts = vec![Part::Text("vorher".into()), Part::Audio(wav.clone())];
+            split_long_parts(&mut parts);
+            assert_eq!(parts, vec![Part::Text("vorher".into()), Part::Audio(wav)]);
+        }
+    }
+
+    #[test]
+    fn a_long_held_dictation_goes_out_in_pieces_with_the_text_so_far() {
+        let (url, seen) = scripted_server(vec![(200, "Erstes Stueck Giovanni."), (200, "zweites Stueck."), (200, "drittes.")]);
+        let settings = custom_settings(&url);
+        let mut parts = vec![Part::Audio(loud_wav_secs(130))];
+        let raw = transcribe_parts(&mut parts, &settings, &no_vocabulary()).unwrap();
+        assert_eq!(raw, "Erstes Stueck Giovanni. zweites Stueck. drittes.");
+        let requests: Vec<String> = seen.try_iter().collect();
+        assert_eq!(requests.len(), 3);
+        assert!(!requests[0].contains("Giovanni"));
+        assert!(requests[1].contains("Giovanni"), "the first piece was not sent as context");
+        assert!(requests[2].contains("Giovanni") && requests[2].contains("zweites"));
+    }
+
+    #[test]
+    fn a_failed_piece_keeps_the_pieces_before_it_as_text_for_the_retry() {
+        let (url, _seen) = scripted_server(vec![(200, "Erstes Stueck."), (500, "")]);
+        let settings = custom_settings(&url);
+        let mut parts = vec![Part::Audio(loud_wav_secs(130))];
+        assert!(transcribe_parts(&mut parts, &settings, &no_vocabulary()).is_err());
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], Part::Text("Erstes Stueck.".into()));
+        assert!(matches!(parts[1], Part::Audio(_)) && matches!(parts[2], Part::Audio(_)));
+        // Every sample that was not transcribed yet is still there.
+        let rest: usize = parts[1..]
+            .iter()
+            .map(|p| match p { Part::Audio(wav) => crate::audio::decode_wav(wav).len(), Part::Text(_) => 0 })
+            .sum();
+        assert!(rest >= 70 * crate::audio::TARGET_RATE as usize);
+
+        // The retry only sends what is left, with the kept text as context.
+        let (url, seen) = scripted_server(vec![(200, "zweites."), (200, "drittes.")]);
+        let settings = custom_settings(&url);
+        let raw = transcribe_parts(&mut parts, &settings, &no_vocabulary()).unwrap();
+        assert_eq!(raw, "Erstes Stueck. zweites. drittes.");
+        let requests: Vec<String> = seen.try_iter().collect();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("Erstes"));
+    }
+
+    #[test]
+    fn a_port_probe_never_eats_an_answer_of_the_test_server() {
+        // Tools on the machine (Zeron's port detection) open every new localhost
+        // port with "HEAD /" right after it starts listening. Such a probe must not
+        // use up a scripted answer or end the server, or the real upload behind it
+        // is refused (the flaky a_long_held_... and a_failed_piece_... runs).
+        let (url, seen) = scripted_server(vec![(200, "nur ein Teil.")]);
+        let port = url.trim_start_matches("http://127.0.0.1:").trim_end_matches("/v1");
+        let mut probe = std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+        // The server may drop the probe after its first bytes, so the rest can fail.
+        let _ = write!(probe, "HEAD / HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n");
+        let _ = probe.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = probe.read(&mut [0u8; 256]);
+        drop(probe);
+        let settings = custom_settings(&url);
+        let mut parts = vec![Part::Audio(loud_wav())];
+        assert_eq!(transcribe_parts(&mut parts, &settings, &no_vocabulary()).unwrap(), "nur ein Teil.");
+        assert_eq!(seen.try_iter().count(), 1, "only the real upload reaches the script");
+    }
+
+    #[test]
+    fn whisper_cpp_servers_get_half_minute_segments() {
+        let mut providers = crate::model::Providers::default();
+        for (provider, api, secs) in [
+            ("groq", "openai", SEGMENT_SECS),
+            ("auto", "openai", SEGMENT_SECS),
+            ("cloudflare", "openai", SEGMENT_SECS),
+            ("local", "openai", LOCAL_SEGMENT_SECS),
+            ("custom", "openai", SEGMENT_SECS),
+            ("custom", "whisper_cpp", LOCAL_SEGMENT_SECS),
+        ] {
+            providers.stt_provider = provider.into();
+            providers.custom_stt_api = api.into();
+            assert_eq!(segment_secs(&providers), secs, "{provider}/{api}");
+        }
+        assert_eq!((SEGMENT_SECS, LOCAL_SEGMENT_SECS), (60, 30));
+    }
+
+    #[test]
+    fn a_dictation_runs_one_segment_loop_even_when_it_changes_mode() {
+        let generation = 9_000_001;
+        assert!(claim_segment_loop(generation));
+        // Push-to-talk became hands-free: same generation, no second loop.
+        assert!(!claim_segment_loop(generation));
+        assert!(claim_segment_loop(generation + 1));
+        assert!(!claim_segment_loop(generation + 1));
+    }
+
+    #[test]
+    fn segments_cut_while_holding_are_transcribed_in_the_background_and_taken_over() {
+        let generation = 9_100_001;
+        let (url, seen) = scripted_server(vec![(200, "Erster Teil Giovanni."), (200, "zweiter Teil.")]);
+        let settings = custom_settings(&url);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || transcribe_segments(generation, rx, move || settings.clone()));
+        // Two cut segments, as the loop files them, then the release with the last piece.
+        let mut parts = vec![Part::Audio(loud_wav_secs(3)), Part::Audio(loud_wav_secs(3))];
+        for (index, part) in parts.iter().enumerate() {
+            let Part::Audio(wav) = part else { unreachable!() };
+            open_segment(generation, index);
+            tx.send((index, wav.clone())).unwrap();
+        }
+        drop(tx);
+        adopt_segments(generation, &mut parts, Duration::from_secs(10));
+        worker.join().unwrap();
+        assert_eq!(parts, vec![Part::Text("Erster Teil Giovanni.".into()), Part::Text("zweiter Teil.".into())]);
+        let requests: Vec<String> = seen.try_iter().collect();
+        assert_eq!(requests.len(), 2, "every segment went out exactly once");
+        assert!(requests[1].contains("Giovanni"), "the first segment was not sent as context");
+        // The slots are gone once the dictation took them over.
+        assert!(SEGMENT_SLOTS.lock().unwrap().iter().all(|s| s.generation != generation));
+    }
+
+    #[test]
+    fn a_failed_background_segment_stays_audio_for_the_finish_step() {
+        let generation = 9_200_001;
+        let (url, _seen) = scripted_server(vec![(500, "")]);
+        let settings = custom_settings(&url);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wav = loud_wav_secs(2);
+        open_segment(generation, 0);
+        tx.send((0, wav.clone())).unwrap();
+        drop(tx);
+        transcribe_segments(generation, rx, move || settings.clone());
+        let mut parts = vec![Part::Audio(wav.clone()), Part::Audio(loud_wav_secs(1))];
+        adopt_segments(generation, &mut parts, Duration::from_secs(5));
+        assert_eq!(parts[0], Part::Audio(wav));
+        assert!(matches!(parts[1], Part::Audio(_)));
+    }
+
+    #[test]
+    fn a_short_dictation_has_no_segments_and_never_waits() {
+        let started = Instant::now();
+        let wav = loud_wav_secs(1);
+        let mut parts = vec![Part::Audio(wav.clone())];
+        adopt_segments(9_300_001, &mut parts, Duration::from_secs(30));
+        assert_eq!(parts, vec![Part::Audio(wav)]);
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn a_segment_worker_that_dies_never_leaves_the_finish_step_waiting() {
+        let generation = 9_400_001;
+        open_segment(generation, 0);
+        std::thread::spawn(move || {
+            let _slot = SlotGuard { generation, index: 0, result: None };
+            panic!("worker died");
+        })
+        .join()
+        .unwrap_err();
+        let started = Instant::now();
+        let mut parts = vec![Part::Audio(loud_wav_secs(1))];
+        adopt_segments(generation, &mut parts, Duration::from_secs(30));
+        assert!(matches!(parts[0], Part::Audio(_)));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

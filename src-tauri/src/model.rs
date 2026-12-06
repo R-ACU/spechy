@@ -158,7 +158,13 @@ pub struct Providers {
     pub openrouter_stt_model: String,
     /// OpenRouter chat model for the polish step.
     pub polish_model: String,
-    pub polish_enabled: bool,
+    /// How much the cleanup may change: "off" | "light" | "balanced" | "thorough"
+    /// (`PolishLevel`). Empty (an old settings.json) reads `polish_enabled_legacy`.
+    #[serde(default)]
+    pub polish_level: String,
+    /// Old on/off switch, only read: false becomes "off", true or missing "balanced".
+    #[serde(default, rename = "polishEnabled", skip_serializing)]
+    pub polish_enabled_legacy: Option<bool>,
     /// Which endpoint runs the cleanup step: "openrouter" | "groq" | "custom" | "cloudflare".
     pub polish_provider: String,
     /// Cleanup providers tried in this order when the one before fails.
@@ -182,9 +188,12 @@ pub struct Providers {
     pub custom_polish_base_url: String,
     pub custom_polish_api_key: String,
     pub custom_polish_model: String,
-    /// Spechy's own Cloudflare Worker (`server/stt`), base url up to /v1. One Worker
-    /// serves transcription and cleanup with the same bearer token.
+    /// Cloudflare account ID for Workers AI called directly (`cloudflare.rs`).
+    pub cloudflare_account_id: String,
+    /// Legacy: Spechy's own Cloudflare Worker (`server/stt`), base url up to /v1.
+    /// Only used while no account ID is set.
     pub cloudflare_base_url: String,
+    /// API token (template "Workers AI"), or the Worker's bearer token on the old route.
     pub cloudflare_api_key: String,
     pub cloudflare_stt_model: String,
     pub cloudflare_polish_model: String,
@@ -203,7 +212,8 @@ impl Default for Providers {
             groq_model: "whisper-large-v3-turbo".into(),
             openrouter_stt_model: "google/gemini-2.5-flash".into(),
             polish_model: "google/gemini-2.5-flash-lite".into(),
-            polish_enabled: true,
+            polish_level: PolishLevel::Balanced.id().into(),
+            polish_enabled_legacy: None,
             polish_provider: "openrouter".into(),
             groq_polish_model: "qwen/qwen3.8-27b".into(),
             custom_stt_base_url: String::new(),
@@ -216,6 +226,7 @@ impl Default for Providers {
             stt_fallbacks: Vec::new(),
             polish_fallbacks: Vec::new(),
             polish_min_words: 0,
+            cloudflare_account_id: String::new(),
             cloudflare_base_url: String::new(),
             cloudflare_api_key: String::new(),
             cloudflare_stt_model: "@cf/openai/whisper-large-v3-turbo".into(),
@@ -224,6 +235,91 @@ impl Default for Providers {
             local_stt_port: 8178,
             local_idle_minutes: 2,
         }
+    }
+}
+
+/// How strongly the cleanup model may change a dictation (Settings > Providers > Cleanup).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolishLevel {
+    /// No model call; dictionary and snippets only.
+    Off,
+    /// Punctuation, capitals and filler sounds; every real word stays.
+    Light,
+    /// Also swaps a misheard word for the similar sounding one the sentence needs.
+    Balanced,
+    /// Also drops repeats and false starts and smooths sentences.
+    Thorough,
+}
+
+impl PolishLevel {
+    pub const ALL: [PolishLevel; 4] = [PolishLevel::Off, PolishLevel::Light, PolishLevel::Balanced, PolishLevel::Thorough];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            PolishLevel::Off => "off",
+            PolishLevel::Light => "light",
+            PolishLevel::Balanced => "balanced",
+            PolishLevel::Thorough => "thorough",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.id() == id.trim())
+    }
+}
+
+impl Providers {
+    /// The cleanup level, also for an old settings.json that only had `polishEnabled`.
+    pub fn polish_level(&self) -> PolishLevel {
+        PolishLevel::parse(&self.polish_level).unwrap_or(match self.polish_enabled_legacy {
+            Some(false) => PolishLevel::Off,
+            _ => PolishLevel::Balanced,
+        })
+    }
+
+    /// Write the level resolved from an old `polishEnabled` into `polish_level`, so the
+    /// page and the next save see it.
+    pub fn migrate_polish_level(&mut self) {
+        self.polish_level = self.polish_level().id().into();
+        self.polish_enabled_legacy = None;
+    }
+}
+
+#[cfg(test)]
+mod polish_level_tests {
+    use super::{PolishLevel, Providers};
+
+    fn level_of(json: &str) -> (PolishLevel, String) {
+        let mut p: Providers = serde_json::from_str(json).unwrap();
+        let level = p.polish_level();
+        p.migrate_polish_level();
+        (level, serde_json::to_string(&p).unwrap())
+    }
+
+    #[test]
+    fn old_on_off_switch_becomes_a_level() {
+        let (level, saved) = level_of(r#"{"polishEnabled":false}"#);
+        assert_eq!(level, PolishLevel::Off);
+        assert!(saved.contains(r#""polishLevel":"off""#), "{saved}");
+        assert!(!saved.contains("polishEnabled"), "the old switch is never written again: {saved}");
+        assert_eq!(level_of(r#"{"polishEnabled":true}"#).0, PolishLevel::Balanced);
+        assert_eq!(level_of(r#"{"groqApiKey":"x"}"#).0, PolishLevel::Balanced);
+        assert_eq!(level_of("{}").0, PolishLevel::Balanced);
+        assert_eq!(Providers::default().polish_level(), PolishLevel::Balanced);
+    }
+
+    #[test]
+    fn a_stored_level_wins_over_the_old_switch_and_round_trips() {
+        assert_eq!(level_of(r#"{"polishLevel":"thorough","polishEnabled":false}"#).0, PolishLevel::Thorough);
+        for level in PolishLevel::ALL {
+            let json = format!(r#"{{"polishLevel":"{}"}}"#, level.id());
+            let (back, saved) = level_of(&json);
+            assert_eq!(back, level);
+            assert_eq!(level_of(&saved).0, level);
+        }
+        // Unknown values fall back like a missing one.
+        assert_eq!(level_of(r#"{"polishLevel":"max"}"#).0, PolishLevel::Balanced);
+        assert_eq!(level_of(r#"{"polishLevel":"max","polishEnabled":false}"#).0, PolishLevel::Off);
     }
 }
 
@@ -523,7 +619,7 @@ impl Default for Settings {
             live_transcript: false,
             return_to_start_window: true,
             return_notice_shown: false,
-            use_screen_context: true,
+            use_screen_context: false,
             suggest_words: true,
             clipboard_hint_count: 0,
             close_hint: CloseHintState::default(),

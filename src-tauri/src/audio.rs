@@ -15,7 +15,7 @@ use cpal::FromSample;
 
 use crate::model::MicDevice;
 
-const TARGET_RATE: u32 = 16_000;
+pub(crate) const TARGET_RATE: u32 = 16_000;
 /// One level callback per 50 ms: about 20 per second.
 const LEVEL_CHUNK: usize = (TARGET_RATE as usize) / 20;
 /// How long opening the microphone may take before the start gives up.
@@ -371,6 +371,30 @@ fn tail_start(len: usize, max_secs: u32) -> (usize, bool) {
 fn split_segment(buffer: &mut Vec<i16>) -> Vec<i16> {
     let cut = quiet_cut_index(buffer, buffer.len().saturating_sub(CUT_SEARCH));
     buffer.drain(..cut).collect()
+}
+
+/// Sample ranges that split a finished recording into pieces of at most
+/// `max_len` samples, each cut at the quietest spot within the last `search`
+/// samples of its piece (`quiet_cut_index`). Recordings up to `whole_up_to`
+/// samples stay one range, and the last piece may run up to `whole_up_to`, so
+/// a part only a little over the limit is not split into a stub. The ranges
+/// are back to back and cover every sample exactly once.
+pub fn piece_ranges(samples: &[i16], max_len: usize, whole_up_to: usize, search: usize) -> Vec<std::ops::Range<usize>> {
+    let len = samples.len();
+    let max_len = max_len.max(1);
+    let whole_up_to = whole_up_to.max(max_len);
+    let search = search.min(max_len - 1);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while len - start > whole_up_to {
+        let window = &samples[start..start + max_len];
+        // At least one sample per piece, so the loop always moves on.
+        let cut = quiet_cut_index(window, max_len - search).clamp(1, max_len);
+        ranges.push(start..start + cut);
+        start += cut;
+    }
+    ranges.push(start..len);
+    ranges
 }
 
 // ------------------------------------------------------------------ encoding
@@ -1018,6 +1042,49 @@ mod tests {
         assert_eq!(quiet_cut_index(&samples, samples.len() + 10), samples.len());
         assert_eq!(quiet_cut_index(&samples, samples.len() - 10), samples.len());
         assert_eq!(quiet_cut_index(&[], 0), 0);
+    }
+
+    #[test]
+    fn piece_ranges_cut_a_long_recording_at_its_pauses() {
+        let rate = TARGET_RATE as usize;
+        // 200 s of speech with short pauses at 55 s, 112 s and 170 s.
+        let mut samples = loud_samples(200 * rate);
+        let pauses = [55 * rate, 112 * rate, 170 * rate];
+        for &at in &pauses {
+            samples[at..at + rate * 3 / 10].iter_mut().for_each(|s| *s = 0);
+        }
+        let (max, whole, search) = (60 * rate, 62 * rate, 10 * rate);
+        let ranges = piece_ranges(&samples, max, whole, search);
+        assert_eq!(ranges.len(), 4);
+        // Back to back from the first to the last sample: nothing lost, nothing twice.
+        assert_eq!(ranges[0].start, 0);
+        assert_eq!(ranges.last().unwrap().end, samples.len());
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+        assert_eq!(ranges.iter().map(|r| r.len()).sum::<usize>(), samples.len());
+        for range in &ranges[..ranges.len() - 1] {
+            assert!(range.len() <= max, "piece of {} samples", range.len());
+        }
+        assert!(ranges.last().unwrap().len() <= whole);
+        // Every cut lands inside a pause.
+        for (range, &at) in ranges.iter().zip(&pauses) {
+            assert!(range.end > at && range.end < at + rate * 3 / 10, "cut at {} not in the pause at {at}", range.end);
+        }
+    }
+
+    #[test]
+    fn piece_ranges_keep_a_short_recording_whole() {
+        let rate = TARGET_RATE as usize;
+        let samples = loud_samples(61 * rate);
+        assert_eq!(piece_ranges(&samples, 60 * rate, 62 * rate, 10 * rate), vec![0..samples.len()]);
+        assert_eq!(piece_ranges(&[], 60 * rate, 62 * rate, 10 * rate), vec![0..0]);
+        // Without any pause the cut still happens within the limit.
+        let long = loud_samples(130 * rate);
+        let ranges = piece_ranges(&long, 60 * rate, 62 * rate, 10 * rate);
+        assert_eq!(ranges.len(), 3);
+        assert!(ranges.iter().take(2).all(|r| r.len() <= 60 * rate && r.len() >= 50 * rate));
+        assert_eq!(ranges.iter().map(|r| r.len()).sum::<usize>(), long.len());
     }
 
     #[test]

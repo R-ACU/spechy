@@ -495,4 +495,27 @@ mod tests {
         let status = stop();
         assert!(!status.running);
     }
+
+    /// The Start and Stop path of Settings > Providers > Custom (same calls as the buttons):
+    /// starts the installed build with the downloaded Whisper Base on port 8080 (or
+    /// SPECHY_TEST_PORT), checks the probe sees it, stops it. Downloads nothing.
+    /// `cargo test --lib library_server_start_probe_stop -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore]
+    fn library_server_start_probe_stop() {
+        let port: u16 = std::env::var("SPECHY_TEST_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
+        assert!(port_free(port), "port {port} is in use, pick another with SPECHY_TEST_PORT");
+        let url = format!("http://127.0.0.1:{port}");
+        assert!(!crate::stt::server_answers(&url));
+        let started = Instant::now();
+        let status = start("ggml-base", port).expect("start");
+        println!("started {:?} on {} in {} ms", status.model_id, status.port, started.elapsed().as_millis());
+        assert!(status.running && status.port == port);
+        let probe = Instant::now();
+        assert!(crate::stt::server_answers(&url));
+        println!("probe answered in {} ms", probe.elapsed().as_millis());
+        assert!(!stop().running);
+        assert!(!crate::stt::server_answers(&url));
+        println!("stopped, port {port} free again: {}", port_free(port));
+    }
 }

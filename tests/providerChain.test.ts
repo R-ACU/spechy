@@ -10,6 +10,7 @@ import {
   addableFallbacks,
   cleanFallbacks,
   cleanupReady,
+  cloudflareReady,
   moveItem,
   polishSections,
   sttSections,
@@ -58,6 +59,14 @@ test("cleanup is ready once any provider of the chain is configured", () => {
   assert.equal(cleanupReady(base({ polishProvider: "cloudflare", cloudflareBaseUrl: "https://w.example/v1" })), false);
   assert.equal(cleanupReady(base({ polishProvider: "cloudflare", cloudflareBaseUrl: "https://w.example/v1", cloudflareApiKey: "t" })), true);
   assert.equal(cleanupReady(base({ polishProvider: "custom", customPolishBaseUrl: "http://localhost:11434/v1", customPolishModel: "llama3.2:3b" })), true);
+});
+
+test("cloudflare is set up with an account ID and token, or the old Worker url and token", () => {
+  assert.equal(cloudflareReady(base({ cloudflareAccountId: "acc" })), false);
+  assert.equal(cloudflareReady(base({ cloudflareAccountId: "acc", cloudflareApiKey: "tok" })), true);
+  assert.equal(cloudflareReady(base({ cloudflareBaseUrl: "https://w.example/v1", cloudflareApiKey: "tok" })), true);
+  assert.equal(cloudflareReady(base({ cloudflareApiKey: "tok" })), false);
+  assert.equal(cleanupReady(base({ polishProvider: "cloudflare", cloudflareAccountId: "acc", cloudflareApiKey: "tok" })), true);
 });
 
 test("only running pauses of the stage are shown, soonest first", () => {

@@ -235,6 +235,9 @@ pub fn failure_from(label: &str, err: ureq::Error) -> Failure {
                 .unwrap_or_default()
                 .to_string();
             let code_name = error.and_then(|e| e.get("code")).and_then(|c| c.as_str()).unwrap_or_default();
+            if let Some(failure) = parsed.as_ref().and_then(|v| cloudflare_failure(label, code, v, pause)) {
+                return failure;
+            }
             let message = match code {
                 401 | 403 => format!("{label}: invalid API key"),
                 402 => format!("{label}: out of credits"),
@@ -252,8 +255,65 @@ pub fn failure_from(label: &str, err: ureq::Error) -> Failure {
                 shared_quota: code_name == "daily_quota",
             }
         }
+        ureq::Error::Transport(t) if timed_out(&t) => Failure::plain(format!("{label}: took too long ({t})")),
         ureq::Error::Transport(t) => Failure::plain(format!("{label}: no connection ({t})")),
     }
+}
+
+/// Milliseconds until the next 00:00 UTC, when Workers AI's free allocation resets.
+fn until_utc_midnight() -> Duration {
+    const DAY: i64 = 86_400_000;
+    let now = now_ms();
+    Duration::from_millis(((now / DAY + 1) * DAY - now).max(1_000) as u64)
+}
+
+/// The Cloudflare API's own error format, `{"success": false, "errors": [{"code",
+/// "message"}]}` (direct Workers AI calls). `None` for any other body.
+fn cloudflare_failure(label: &str, status: u16, body: &serde_json::Value, pause: Option<Duration>) -> Option<Failure> {
+    let first = body.get("errors")?.as_array()?.first()?;
+    let message = first.get("message").and_then(|m| m.as_str()).unwrap_or_default();
+    let code = first.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+    let has = |needle: &str| message.to_ascii_lowercase().contains(needle);
+    let failure = |text: &str| Failure::plain(format!("{label}: {text}"));
+    Some(if code == 4006 || has("daily free allocation") {
+        Failure {
+            message: format!("{label}: the free daily quota is used up"),
+            limited: true,
+            pause: Some(until_utc_midnight()),
+            shared_quota: true,
+        }
+    } else if matches!(code, 3036 | 3007 | 971) || status == 429 || has("rate limit") {
+        Failure { message: format!("{label}: rate limited, try again"), limited: true, pause, shared_quota: false }
+    } else if matches!(code, 10000 | 9109 | 9106 | 10001) || status == 401 || status == 403 {
+        failure("the API token is invalid or has no Workers AI access")
+    } else if matches!(code, 7003 | 7000) || has("could not route") {
+        failure("the account ID was not found")
+    } else if code == 3040 || has("capacity") {
+        failure("out of capacity right now, try again")
+    } else if matches!(code, 5007 | 5035) || has("no such model") {
+        failure("this model is not available on your account")
+    } else if status >= 500 {
+        failure("the service is having trouble, try again")
+    } else if !message.is_empty() {
+        failure(message)
+    } else {
+        failure(&format!("request failed ({status})"))
+    })
+}
+
+/// A transport error that is a timeout (the server is there but did not answer
+/// in time, e.g. a local CPU server on a long recording), not a missing connection.
+fn timed_out(transport: &ureq::Transport) -> bool {
+    let mut source = std::error::Error::source(transport);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            if matches!(io.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+                return true;
+            }
+        }
+        source = error.source();
+    }
+    false
 }
 
 // ---------- Running a chain ----------
@@ -510,5 +570,28 @@ pub(crate) mod tests {
         let until = blocked_until(Stage::Stt, "groq").unwrap();
         assert!((until - now_ms() - 600_000).abs() < 2_000);
         clear_blocks();
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_in_time_is_too_slow_not_offline() {
+        // Accepts the connection but never answers, like a local CPU server on a long recording.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let held = listener.accept();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+        });
+        let agent = ureq::AgentBuilder::new().timeout_read(Duration::from_millis(200)).build();
+        let err = agent.get(&format!("http://{address}/inference")).call().unwrap_err();
+        let _ = done_tx.send(());
+        let failure = failure_from("Your server", err);
+        assert!(failure.message.starts_with("Your server: took too long"), "{}", failure.message);
+
+        // Nobody listening at all stays "no connection".
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let err = ureq::get(&format!("http://{closed}/inference")).call().unwrap_err();
+        assert!(failure_from("Your server", err).message.starts_with("Your server: no connection"));
     }
 }

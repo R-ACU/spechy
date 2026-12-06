@@ -356,3 +356,6 @@
 .tsw-name .tsw-scr { color: var(--text-3); }
 .tsw-bar { font-size: 11px; letter-spacing: 0.12em; color: var(--text-3); white-space: pre; }
 .tsw-bar .tsw-fill { color: var(--accent); }
+:root:is([data-skin="halftone"], [data-skin="ascii"], [data-skin="genesis"], [data-skin="bloom"], [data-skin="horizon"]) .set-panel :is(.pv2-tile:not(.on), .pv2-step, .pv2-pause) {
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+}

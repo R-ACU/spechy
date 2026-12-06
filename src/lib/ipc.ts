@@ -27,6 +27,8 @@ export interface Hotkeys { pushToTalk: string; handsFree: string; command: strin
 
 export type SttProvider = "auto" | "groq" | "openrouter" | "custom" | "cloudflare" | "local";
 export type PolishProvider = "openrouter" | "groq" | "custom" | "cloudflare";
+/** Cleanup strength (`PolishLevel` in model.rs). */
+export type PolishLevel = "off" | "light" | "balanced" | "thorough";
 /** Which catalogue the model picker asks for (also the provider id for `test_provider`). */
 export type ModelSource = "groq" | "openrouter" | "custom_stt" | "custom_polish" | "cloudflare_stt" | "cloudflare_polish";
 
@@ -37,7 +39,8 @@ export interface Providers {
   groqModel: string;
   openrouterSttModel: string;
   polishModel: string;
-  polishEnabled: boolean;
+  /** How much the cleanup may change; "off" skips the model (dictionary and snippets still run). */
+  polishLevel: PolishLevel;
   polishProvider: PolishProvider;
   groqPolishModel: string;
   /** Own or local OpenAI-compatible server, base url up to /v1. */
@@ -53,9 +56,11 @@ export interface Providers {
   sttFallbacks: string[];
   /** Ordered stand ins after `polishProvider`: "groq" | "openrouter" | "cloudflare" | "custom". */
   polishFallbacks: string[];
-  /** Own Cloudflare Worker (server/stt), base url up to and including /v1. Shared by transcription and cleanup. */
+  /** Cloudflare account ID: Workers AI is called directly (transcription and cleanup). */
+  cloudflareAccountId: string;
+  /** Legacy: own Cloudflare Worker (server/stt), base url up to /v1. Only used while no account ID is set. */
   cloudflareBaseUrl: string;
-  /** Bearer token of the Worker (STT_TOKEN). */
+  /** API token (template "Workers AI"), or the Worker's bearer token on the legacy route. Never exported. */
   cloudflareApiKey: string;
   cloudflareSttModel: string;
   cloudflarePolishModel: string;
@@ -331,6 +336,8 @@ export const api = {
   startMicTest: (device: string) => invoke<void>("start_mic_test", { device }),
   stopMicTest: () => invoke<void>("stop_mic_test"),
   testProvider: (provider: ModelSource, apiKey: string) => invoke<string>("test_provider", { provider, apiKey }),
+  /** Checks an account ID and token as typed (one free catalogue request). */
+  testCloudflare: (accountId: string, apiKey: string) => invoke<string>("test_cloudflare", { accountId, apiKey }),
   listModels: (provider: ModelSource, refresh = false) => invoke<ModelInfo[]>("list_models", { provider, refresh }),
   /** Which providers of the chain are paused right now and whether the on demand local server runs. */
   chainStatus: () => invoke<ChainStatus>("chain_status"),
@@ -353,6 +360,8 @@ export const api = {
   },
   startLocalServer: (modelId: string, port: number) => invoke<LocalServerStatus>("start_local_server", { modelId, port }),
   stopLocalServer: () => invoke<LocalServerStatus>("stop_local_server"),
+  /** Does anything answer at this address within about a second? Any HTTP status counts; no model call, no key. */
+  probeServer: (url: string) => invoke<boolean>("probe_server", { url }),
   getAppVersion: () => invoke<string>("get_app_version"),
   // pill look (Settings > Pill)
   pillStyles: (dpr: number) => invoke<PillStyleCard[]>("pill_styles", { dpr }),

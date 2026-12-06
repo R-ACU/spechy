@@ -230,15 +230,9 @@ fn pick_provider(p: &Providers) -> Result<&'static str, String> {
     }
 }
 
-/// Is the Cloudflare Worker set up (address and token)?
+/// Is Cloudflare set up (account ID and token, or the old Worker url and token)?
 pub fn cloudflare_ready(p: &Providers) -> Result<(), String> {
-    if p.cloudflare_base_url.trim().is_empty() {
-        Err("No address is set for your Cloudflare Worker. Add one in Settings.".into())
-    } else if p.cloudflare_api_key.trim().is_empty() {
-        Err("No token is set for your Cloudflare Worker. Add one in Settings.".into())
-    } else {
-        Ok(())
-    }
+    crate::cloudflare::route(p).map(|_| ())
 }
 
 /// Does this provider have what it needs (key, address, model)?
@@ -390,15 +384,30 @@ fn transcribe_with(p: &Providers, provider: &str, req: &SttRequest, context: Opt
     }
     match provider {
         "groq" => transcribe_openai_compatible(GROQ_BASE, &p.groq_api_key, &p.groq_model, req, context, "Groq", "groq"),
-        "cloudflare" => transcribe_openai_compatible(
-            &p.cloudflare_base_url,
-            &p.cloudflare_api_key,
-            &p.cloudflare_stt_model,
-            req,
-            context,
-            "Cloudflare",
-            "cloudflare",
-        ),
+        "cloudflare" => match crate::cloudflare::route(p)? {
+            crate::cloudflare::Route::Direct { account } => {
+                let (prompt, sentence) = prompt_parts(req.language, prompt_vocabulary(req), context);
+                let text = crate::cloudflare::transcribe(
+                    crate::cloudflare::API_BASE,
+                    &account,
+                    &p.cloudflare_api_key,
+                    &p.cloudflare_stt_model,
+                    req.wav,
+                    req.language,
+                    &prompt,
+                )?;
+                Ok(strip_prompt_echo(&text, &sentence))
+            }
+            crate::cloudflare::Route::Worker { base } => transcribe_openai_compatible(
+                &base,
+                &p.cloudflare_api_key,
+                &p.cloudflare_stt_model,
+                req,
+                context,
+                "Cloudflare",
+                "cloudflare",
+            ),
+        },
         "local" => {
             let (base, _in_use) =
                 crate::local_server::ensure_for_chain(&p.local_stt_model, p.local_stt_port, p.local_idle_minutes, !req.partial)?;
@@ -676,9 +685,13 @@ pub fn test_key(provider: &str, key: &str) -> Result<String, String> {
             (base, key.trim().to_string(), "Your server", false)
         }
         "cloudflare_stt" | "cloudflare_polish" | "cloudflare" => {
-            let base = crate::settings::current().providers.cloudflare_base_url;
+            let p = crate::settings::current().providers;
+            if !p.cloudflare_account_id.trim().is_empty() {
+                return crate::cloudflare::test(crate::cloudflare::API_BASE, &p.cloudflare_account_id, key);
+            }
+            let base = p.cloudflare_base_url;
             if base.trim().is_empty() {
-                return Err("Enter the Worker address first".into());
+                return Err("Enter your account ID first".into());
             }
             (base, key.trim().to_string(), "Cloudflare", false)
         }
@@ -771,6 +784,26 @@ fn parse_models(json: &serde_json::Value, kind: &str) -> Vec<ModelInfo> {
     out
 }
 
+/// Whether anything answers at `url` within about a second, for the server status in
+/// Settings > Providers. Any HTTP status counts (whisper.cpp, LM Studio and Ollama answer
+/// the base url differently); only a refused, unreachable or silent server is off. No
+/// model call and no key is sent.
+pub fn server_answers(url: &str) -> bool {
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return false;
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_millis(1000))
+        .timeout(std::time::Duration::from_millis(1500))
+        .redirects(0)
+        .build();
+    match agent.get(url).call() {
+        Ok(_) | Err(ureq::Error::Status(..)) => true,
+        Err(ureq::Error::Transport(_)) => false,
+    }
+}
+
 /// Every model a provider offers. `provider` is "groq", "openrouter", "custom_stt"
 /// or "custom_polish"; the custom ones read their base url from the settings.
 pub fn list_models(provider: &str, refresh: bool) -> Result<Vec<ModelInfo>, String> {
@@ -784,6 +817,10 @@ pub fn list_models(provider: &str, refresh: bool) -> Result<Vec<ModelInfo>, Stri
         }
     }
     let p = crate::settings::current().providers;
+    // Direct Workers AI: the measured free-plan models, no request needed.
+    if provider.starts_with("cloudflare") && !p.cloudflare_account_id.trim().is_empty() {
+        return Ok(crate::cloudflare::models(provider == "cloudflare_stt"));
+    }
     let (base, key, label, kind) = match provider {
         "groq" => (GROQ_BASE.to_string(), p.groq_api_key, "Groq", "groq"),
         "openrouter" => (OPENROUTER_BASE.to_string(), p.openrouter_api_key, "OpenRouter", "openrouter"),
@@ -814,6 +851,33 @@ pub fn list_models(provider: &str, refresh: bool) -> Result<Vec<ModelInfo>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_answers_with_any_status_and_a_closed_port_does_not() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = std::thread::spawn(move || {
+            // Only our probe counts: other local tools may knock first (see accept_upload in pipeline.rs).
+            for _ in 0..4 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if !String::from_utf8_lossy(&buf[..n]).starts_with("GET / ") {
+                    continue;
+                }
+                let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+        });
+        assert!(server_answers(&format!("http://127.0.0.1:{port}")));
+        serve.join().unwrap();
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(!server_answers(&format!("http://127.0.0.1:{closed}")));
+        assert!(!server_answers("not a url"));
+        assert!(!server_answers(""));
+    }
 
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -959,7 +1023,7 @@ mod tests {
         p.stt_fallbacks = vec!["openrouter".into(), "groq".into(), "nonsense".into()];
         assert_eq!(stt_links(&p, Purpose::Dictation, false).unwrap(), vec![Link::new("groq")]);
         p.stt_fallbacks.clear();
-        assert!(stt_links(&p, Purpose::Dictation, false).unwrap_err().contains("Cloudflare Worker"));
+        assert!(stt_links(&p, Purpose::Dictation, false).unwrap_err().contains("Cloudflare account ID"));
     }
 
     fn words(list: &[&str]) -> Vec<String> {

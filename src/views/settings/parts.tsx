@@ -29,29 +29,6 @@ export function Row({ label, sub, extra, children }: { label: ReactNode; sub?: R
   );
 }
 
-export interface ChoiceOption<T extends string> { value: T; label: string; desc: string }
-
-/** Segmented choice: one tile per option with a one line explanation under the name. */
-export function Choice<T extends string>({ value, options, onChange, className = "" }: { value: T; options: ChoiceOption<T>[]; onChange: (v: T) => void; className?: string }) {
-  return (
-    <div className={`pv-choice ${className}`} role="radiogroup">
-      {options.map((o) => (
-        <button
-          key={o.value}
-          type="button"
-          role="radio"
-          aria-checked={value === o.value}
-          className={`pv-tile ${value === o.value ? "active" : ""}`}
-          onClick={() => onChange(o.value)}
-        >
-          <span className="pv-tile-name">{o.label}</span>
-          <span className="pv-tile-desc">{o.desc}</span>
-        </button>
-      ))}
-    </div>
-  );
-}
-
 /** Renders "Ctrl+Win+Space" as separate key caps. */
 export function Chord({ chord }: { chord: string }) {
   const parts = chord.split("+").map((p) => p.trim()).filter(Boolean);

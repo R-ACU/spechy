@@ -207,7 +207,8 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 .listbox { position: relative; }
 .listbox-btn { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 40px; padding: 0 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--field-bg); min-width: 160px; width: 100%; }
 .listbox-btn:focus-visible { outline: 2px solid var(--text-3); outline-offset: 1px; }
-.listbox-menu { position: absolute; z-index: 40; top: calc(100% + 6px); left: 0; right: 0; background: var(--menu-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-2); padding: 6px; max-height: 260px; overflow-y: auto; }
+/* Portalled into <body>; usePopover (ui.tsx) sets position: fixed, side, width and max-height. */
+.listbox-menu { position: fixed; z-index: 180; box-sizing: border-box; background: var(--menu-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-2); padding: 6px; overflow-y: auto; overscroll-behavior: contain; }
 .listbox-opt { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
 .listbox-opt + .listbox-opt { margin-top: 4px; }
 .listbox-opt:hover, .listbox-opt.focus { background: var(--surface-2); }
@@ -320,44 +321,33 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 .set-chip button:hover { background: var(--border-strong); color: var(--text); }
 
 /* Providers: choice tiles and the model picker */
-.pv-block { padding: 16px 0; border-bottom: 1px solid var(--border-strong); }
-.pv-block:last-child { border-bottom: 0; }
-.pv-choice { display: grid; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); gap: 10px; }
-.pv-choice-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); } /* six transcription tiles: two even rows */
-.pv-tile { display: block; text-align: left; padding: 12px 14px; border-radius: var(--radius); background: var(--surface-3); border: 1px solid transparent; transition: background 120ms var(--ease), border-color 120ms var(--ease); }
-.pv-tile:hover { background: var(--field-bg); }
-.pv-tile.active { border-color: var(--text); background: var(--field-bg); }
-.pv-tile-name { display: block; font-size: 14px; font-weight: 600; margin-bottom: 4px; }
-.pv-tile-desc { display: block; font-size: 12.5px; color: var(--text-2); line-height: 1.45; }
-.pv-status { flex-basis: 100%; font-size: 12.5px; margin-top: -2px; text-align: right; max-width: 330px; line-height: 1.4; }
-.pv-status.ok { color: var(--success); }
-.pv-status.bad { color: var(--danger); }
 
 .mp { position: relative; }
 .mp-btn { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 40px; padding: 0 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--field-bg); min-width: 260px; width: 100%; }
 .mp-btn:focus-visible { outline: 2px solid var(--text-3); outline-offset: 1px; }
 .mp-btn-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; }
-.mp-menu { position: absolute; z-index: 50; top: calc(100% + 6px); right: 0; width: 340px; max-width: 78vw; background: var(--menu-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-2); padding: 6px; animation: pop-in 140ms var(--ease); }
-.mp-menu.up { top: auto; bottom: calc(100% + 6px); }
-.mp-search .input { height: 34px; font-size: 13px; }
-.mp-list { max-height: 250px; overflow-y: auto; margin-top: 6px; }
-.mp-group { padding: 8px 8px 4px; font-size: 11px; }
-.mp-opt { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 8px; border-radius: 6px; cursor: pointer; }
-.mp-opt + .mp-opt { margin-top: 4px; }
-.mp-opt:hover, .mp-opt.focus { background: var(--surface-2); }
-.mp-opt.selected .mp-id { font-weight: 600; }
-.mp-opt-text { min-width: 0; }
-.mp-id { display: block; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mp-name { display: block; font-size: 11.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mp-badges { display: flex; align-items: center; gap: 4px; flex: none; }
-.mp-badge { font-size: 10px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; padding: 2px 6px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); }
-.mp-badge.free { background: var(--teal-100); color: var(--teal-900); }
-.mp-msg { padding: 8px; font-size: 12.5px; line-height: 1.45; }
-.mp-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; padding: 8px 4px 2px; border-top: 1px solid var(--border); }
-.mp-custom-btn, .mp-refresh { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); padding: 4px 6px; border-radius: 6px; }
-.mp-custom-btn:hover, .mp-refresh:hover { background: var(--surface-2); color: var(--text); }
-.mp-refresh:disabled { color: var(--text-3); }
-.mp-custom-input { height: 32px; font-size: 13px; }
+/* Same surface, radii and rows as .listbox-menu. Portalled into <body>; usePopover (ui.tsx) places it.
+   When space is short only the list shrinks, search and the last row stay. */
+.mp-menu { position: fixed; z-index: 180; box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; background: var(--menu-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-2); padding: 6px; animation: pop-in 140ms var(--ease); }
+.mp-search { flex: none; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 4px 0 10px; color: var(--text-3); }
+.mp-search input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; padding: 0; background: transparent; font: inherit; font-size: 13.5px; color: var(--text); }
+.mp-search input::placeholder { color: var(--text-3); }
+.mp-refresh { flex: none; width: 26px; height: 26px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-3); }
+.mp-refresh:hover { background: var(--surface-2); color: var(--text); }
+.mp-refresh:disabled { background: transparent; cursor: default; }
+.mp-refresh .spin { animation: mp-spin 0.9s linear infinite; }
+@keyframes mp-spin { to { transform: rotate(360deg); } }
+.mp-menu .listbox-sep { flex: none; }
+.mp-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.mp-label { padding: 2px 10px 6px; font-size: 12px; color: var(--text-3); }
+.mp-menu .listbox-opt { gap: 12px; }
+.mp-opt-id { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; }
+.mp-menu .listbox-opt > svg, .mp-menu .listbox-opt-hint { flex: none; margin-left: 0; }
+.mp-menu .mp-other { flex: none; justify-content: flex-start; gap: 9px; color: var(--text-2); }
+.mp-menu .mp-other svg { color: var(--text-3); }
+.mp-msg { padding: 4px 10px 8px; font-size: 12.5px; line-height: 1.45; color: var(--text-3); }
+.mp-msg.bad { color: var(--danger); }
+@media (prefers-reduced-motion: reduce) { .mp-refresh .spin { animation: none; } }
 
 .set-note { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 18px; border-radius: var(--radius); background: var(--teal-100); color: var(--teal-900); font-size: 13px; }
 
@@ -693,41 +683,8 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 .notification-notes .notification-link { margin-top: 10px; }
 
 /* ============================================================ Local model library */
-.pv-local { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.pv-local-text { min-width: 0; }
-.pv-local-title { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; }
-.pv-local-sub { font-size: 12.5px; line-height: 1.45; }
-.pv-hint { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 14px; margin: 14px 0 0; border-radius: var(--radius); background: var(--surface-2); font-size: 12.5px; color: var(--text-2); }
 
 /* Provider chain: fallbacks list, per provider section titles, pauses, setup steps */
-.pv-fb-head { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
-.pv-fb-add { flex: none; }
-.pv-fb-add .listbox-btn { min-width: 180px; }
-.pv-chain { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
-.pv-chain-item { display: flex; align-items: center; gap: 10px; padding: 4px 4px 4px 10px; border-radius: var(--radius-sm); background: var(--surface-3); }
-.pv-chain-item .pv-chain-num { background: var(--field-bg); }
-.pv-chain-num { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%; background: var(--surface-3); color: var(--text-2); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.pv-chain-name { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 500; }
-.pv-chain-actions { display: flex; gap: 4px; }
-.pv-chain-actions .icon-btn { width: 28px; height: 28px; border-radius: 6px; }
-.pv-chain-actions .icon-btn:disabled { color: var(--text-3); opacity: 0.45; background: transparent; cursor: default; }
-.pv-pauses { display: flex; flex-direction: column; gap: 6px; padding-top: 14px; }
-.pv-pause { display: flex; align-items: flex-start; gap: 8px; padding: 10px 14px; border-radius: var(--radius); background: var(--surface-2); font-size: 12.5px; line-height: 1.45; color: var(--text-2); }
-.pv-pause svg { flex: none; margin-top: 2px; color: var(--text-3); }
-.pv-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 22px 0 0; font-size: 12px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-2); }
-.pv-head-role { font-size: 11px; font-weight: 500; letter-spacing: 0.06em; color: var(--text-3); }
-.pv-head + .set-row, .pv-head + .pv-block { padding-top: 10px; }
-.pv-more { margin-top: 8px; }
-.pv-more summary { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; list-style: none; font-size: 12.5px; font-weight: 500; color: var(--text-2); transition: color 120ms var(--ease); }
-.pv-more summary::-webkit-details-marker { display: none; }
-.pv-more summary:hover { color: var(--text); }
-.pv-more-icon { transition: transform 140ms var(--ease); }
-.pv-more[open] .pv-more-icon { transform: rotate(90deg); }
-.pv-steps { margin: 8px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; line-height: 1.5; color: var(--text-2); }
-.pv-code { padding: 1px 5px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.92em; background: var(--surface-3); color: var(--text); white-space: nowrap; }
-.pv-listbox .listbox-btn { min-width: 220px; }
-.pv-port { width: 110px; font-variant-numeric: tabular-nums; }
-@media (prefers-reduced-motion: reduce) { .pv-more-icon { transition: none; } }
 
 /* The library opens on top of the settings panel, so it needs a higher layer. */
 .mlib-backdrop { z-index: 140; }
@@ -888,3 +845,195 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 .help-actions-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .btn.help-star { padding: 0 12px; }
 .btn.help-star:hover { background: color-mix(in srgb, var(--surface-3) 70%, transparent); }
+
+/* Listbox options with a mark in front (provider pickers), greyed options and a divider. */
+.listbox-cur { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
+.listbox-cur-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.listbox-opt-l { display: flex; align-items: center; gap: 9px; white-space: nowrap; }
+.listbox-opt-hint { font-size: 12px; color: var(--text-3); font-weight: 400; white-space: nowrap; margin-left: 14px; }
+.listbox-opt.off { color: var(--text-3); cursor: default; }
+.listbox-opt.off:hover { background: transparent; }
+.listbox-opt.off .pv-logo { opacity: 0.45; }
+.listbox-sep { height: 1px; background: var(--border); margin: 6px 4px; }
+
+/* ------------------------------------------------------------------ Settings > Providers (tabs, tiles, chains) */
+.pv-logo { display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--text); }
+.pv-logo svg { display: block; width: 100%; height: 100%; }
+.pv-logo svg path { fill: currentColor; }
+.pv2 .tabs { gap: 28px; margin: -6px 0 22px; }
+.pv2 .tab { font-size: 15px; padding: 4px 0 11px; border-bottom-width: 2px; }
+/* Tab switch: the underline is its own element that glides to the new tab and takes its width
+   (lib/slidingIndicator.ts sizes it to the active tab, ::after draws the 2 px line at its foot).
+   The new tab's content fades in from a few px on the side it was picked from. */
+.pv2-tabbar { position: relative; }
+.pv2 .tab.active { border-bottom-color: transparent; }
+.pv2-tab-mark { position: absolute; left: 0; top: 0; pointer-events: none; opacity: 0; transition: transform 240ms var(--ease-glide), width 240ms var(--ease-glide); }
+.pv2-tab-mark::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--text); }
+.pv2-pane.from-right { animation: pv2-in-right 220ms var(--ease-glide) both; }
+.pv2-pane.from-left { animation: pv2-in-left 220ms var(--ease-glide) both; }
+@keyframes pv2-in-right { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: none; } }
+@keyframes pv2-in-left { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: none; } }
+/* The 8 px shift must never widen the scroll area (no horizontal scrollbar while it slides). */
+.set-body:has(.pv2) { overflow-x: hidden; }
+@media (prefers-reduced-motion: reduce) {
+  .pv2-tab-mark { transition: none; }
+  .pv2-pane.from-right, .pv2-pane.from-left { animation: fade-in 160ms var(--ease) both; }
+}
+.pv2-tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-bottom: 18px; }
+.pv2-tile { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 13px 12px 12px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid transparent; text-align: left; transition: background 120ms var(--ease), border-color 120ms var(--ease); }
+.pv2-tile:hover { background: var(--surface-3); }
+.pv2-tile.on { background: var(--field-bg); border-color: var(--text); }
+.pv2-tile-name { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.pv2-tile-st { font-size: 12px; color: var(--text-3); display: flex; align-items: center; gap: 6px; margin-top: -6px; white-space: nowrap; }
+.pv2-tile-st.on { color: var(--success); }
+.pv2-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--success); flex: none; }
+.pv2-dot.none { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-3); }
+/* Servers: set up but off is a calm filled grey dot (never red), "starts when needed" or still checking a hollow green ring. */
+.pv2-dot.off { background: var(--text-3); }
+.pv2-dot.idle { background: transparent; box-shadow: inset 0 0 0 1.5px var(--success); }
+.pv2-tile-st.idle { color: var(--text-2); }
+.pv2-run { display: flex; align-items: center; gap: 7px; }
+/* Custom with an OpenAI compatible transcription server has four rows: a little tighter, so 1180x780 needs no scrolling. */
+.pv2-card.compact.dense .pv2-row { padding: 10px 0; }
+.pv2-run.up { color: var(--success); font-weight: 500; }
+.pv2-key > .input { flex: 1; min-width: 0; }
+.pv2-key > .btn { flex: none; }
+.pv2-fixed { font-size: 13px; color: var(--text-3); padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pv2-card { padding: 4px 22px; }
+.pv2-row { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 18px 0; border-bottom: 1px solid var(--border-strong); }
+.pv2-row:last-child { border-bottom: 0; }
+.pv2-card.compact .pv2-row { padding: 13px 0; }
+.pv2-row-text { min-width: 0; }
+.pv2-row-label { font-size: 15px; font-weight: 500; display: flex; align-items: center; gap: 12px; }
+.pv2-row-sub { font-size: 13px; color: var(--text-2); margin-top: 3px; }
+.pv2-row-ctl { width: 330px; flex: none; display: flex; justify-content: flex-end; }
+.pv2-row-ctl > .listbox, .pv2-row-ctl > .input, .pv2-row-ctl > .pv2-key, .pv2-row-ctl > .mp { width: 100%; }
+.pv2-row-ctl .mp-btn { min-width: 0; }
+.pv2-row-ctl .listbox-btn { min-width: 0; }
+.pv2-key { display: flex; align-items: center; gap: 8px; }
+.pv2-key .set-secret { flex: 1; min-width: 0; }
+.pv2-key .set-secret .input { min-width: 0; letter-spacing: 0.1em; }
+.pv2-key .set-secret .input:placeholder-shown, .pv2-key .set-secret .input[type="text"] { letter-spacing: 0; }
+.pv2-port { max-width: 120px; font-variant-numeric: tabular-nums; }
+.pv2-status { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; }
+.pv2-status.ok { color: var(--success); }
+/* Groq costs nothing: a quiet note in the status green beside "Get a key" (not purple, that is for hints). */
+.pv2-free { font-size: 12.5px; font-weight: 500; color: var(--success); white-space: nowrap; }
+.pv2-status.bad { color: var(--danger); }
+.pv2-link { white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; margin: -4px -8px; border-radius: 6px; font-size: 13px; color: var(--text-2); font-weight: 500; transition: background 120ms var(--ease), color 120ms var(--ease); }
+.pv2-link:hover { background: var(--surface-3); color: var(--text); }
+.pv2-link.hint { color: var(--hint-accent); }
+.pv2-link.hint:hover { background: var(--hint-soft); color: var(--hint-accent); }
+.pv2-foot { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-top: 14px; padding: 0 4px; font-size: 13px; color: var(--text-3); }
+.pv2-foot-r { display: flex; align-items: center; gap: 18px; margin-left: auto; }
+.pv2-foot > .pv2-link.hint { margin-left: -4px; }
+.pv2-seg { display: inline-flex; gap: 4px; padding: 4px; margin: 12px 0 2px; border-radius: 10px; background: var(--surface-3); }
+.pv2-seg button { height: 28px; padding: 0 12px; border-radius: 7px; font-size: 13px; color: var(--text-2); }
+.pv2-seg button:hover { color: var(--text); }
+.pv2-seg button.on { background: var(--field-bg); color: var(--text); font-weight: 600; }
+.pv2-sub { font-size: 13px; color: var(--text-2); margin: 0 0 14px; }
+.pv2-chain { padding: 14px 18px; }
+.pv2-slot { display: grid; grid-template-columns: 82px minmax(140px, 190px) minmax(0, 1fr) 32px; align-items: center; gap: 10px; }
+.pv2-slot .mp-btn { min-width: 0; }
+.pv2-slot + .pv2-slot { margin-top: 10px; }
+.pv2-chain .listbox-btn { min-width: 0; }
+.pv2-slot-label { font-size: 13px; font-weight: 600; color: var(--text-2); }
+.pv2-slot-label.main { color: var(--text); }
+.pv2-add { position: relative; margin-top: 12px; margin-left: 84px; }
+.pv2-add .btn:disabled { opacity: 0.45; cursor: default; }
+.pv2-add-anchor { display: inline-flex; }
+.menu.menu-pop { z-index: 180; box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain; }
+.menu-pop .menu-item:focus-visible { outline: none; background: var(--surface-2); }
+/* Fallback tab: both chains under a small heading each. */
+.pv2-fb-head { display: flex; align-items: center; gap: 10px; margin: 0 2px 8px; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.pv2-fb-head svg { color: var(--text-3); }
+.pv2-fb-head.gap { margin-top: 20px; }
+.pv2-local-hint { display: flex; align-items: center; gap: 14px; margin: 10px 4px 0; font-size: 12.5px; color: var(--text-3); }
+
+/* Cleanup tab: level slider with a live example (CleanupLevel.tsx, mockup cleanup-levels variant 3). */
+.pv2-cl { padding: 18px 22px; }
+.pv2-cl-top { display: flex; align-items: baseline; gap: 12px; }
+.pv2-cl-title { font-size: 15px; font-weight: 500; }
+.pv2-cl-desc { margin-left: auto; font-size: 13px; color: var(--text-2); text-align: right; animation: fade-in 180ms var(--ease-glide); }
+.pv2-cl-slider { position: relative; margin: 14px 10px 0; padding-bottom: 4px; cursor: pointer; touch-action: none; user-select: none; outline: none; }
+.pv2-cl-rail { position: relative; height: 26px; }
+.pv2-cl-track, .pv2-cl-fill { position: absolute; left: 0; right: 0; top: 11px; height: 4px; border-radius: 2px; }
+.pv2-cl-track { background: var(--surface-3); }
+.pv2-cl-fill { background: var(--text); transform-origin: left center; will-change: transform; }
+.pv2-cl-stop { position: absolute; top: 9px; width: 8px; height: 8px; margin-left: -4px; border-radius: 50%; background: var(--border-strong); transition: background-color 160ms var(--ease-glide); }
+.pv2-cl-stop.past { background: var(--text); }
+.pv2-cl-thumb { position: absolute; left: -11px; top: 2px; width: 22px; height: 22px; will-change: transform; }
+.pv2-cl-thumb span { display: block; width: 100%; height: 100%; border-radius: 50%; background: var(--text); box-shadow: var(--shadow-1); cursor: grab; transition: transform 140ms var(--ease-glide), box-shadow 140ms var(--ease-glide); }
+.pv2-cl-slider:hover .pv2-cl-thumb span { transform: scale(1.06); }
+.pv2-cl-slider.dragging, .pv2-cl-slider.dragging .pv2-cl-thumb span { cursor: grabbing; }
+.pv2-cl-slider.dragging .pv2-cl-thumb span { transform: scale(1.12); }
+.pv2-cl-slider:focus-visible .pv2-cl-thumb span { box-shadow: var(--shadow-1), 0 0 0 4px var(--ring-strong); }
+.pv2-cl-labels { position: relative; height: 20px; margin-top: 4px; }
+.pv2-cl-lab { position: absolute; top: 0; transform: translateX(-50%); font-size: 12.5px; color: var(--text-3); white-space: nowrap; transition: color 160ms var(--ease-glide); }
+.pv2-cl-lab.on { color: var(--text); font-weight: 600; }
+/* The end labels hug the ends of the rail instead of hanging past the card. */
+.pv2-cl-lab:first-child { transform: translateX(-10px); }
+.pv2-cl-lab:last-child { transform: translateX(calc(-100% + 10px)); }
+.pv2-cl-ex { margin-top: 12px; padding: 14px 18px 16px; border-radius: var(--radius); background: var(--field-bg); }
+.pv2-cl-heard { font-size: 12.5px; line-height: 1.5; color: var(--text-2); }
+.pv2-cl-tag { margin-right: 10px; font-size: 12px; font-weight: 600; color: var(--text-3); }
+.pv2-cl-out { margin: 8px 0 0; font-size: 15px; line-height: 1.6; color: var(--text); min-height: 48px; }
+/* One word: struck words draw their line, swapped-in words get a soft mark, new words fade in. */
+.pv2-cl-wt { position: relative; display: inline-block; isolation: isolate; text-decoration: underline wavy transparent; text-underline-offset: 4px; transition: color 200ms var(--ease-glide), text-decoration-color 200ms var(--ease-glide); }
+.pv2-cl-wt::after { content: ""; position: absolute; left: -1px; right: -1px; top: 54%; height: 1.5px; border-radius: 1px; background: currentColor; transform: scaleX(0); transform-origin: left center; transition: transform 240ms var(--ease-glide); }
+.pv2-cl-wt::before { content: ""; position: absolute; inset: 1px -3px; z-index: -1; border-radius: 4px; background: color-mix(in srgb, var(--success) 26%, transparent); opacity: 0; transition: opacity 200ms var(--ease-glide); }
+.pv2-cl-w.del .pv2-cl-wt { color: var(--text-3); }
+.pv2-cl-w.del .pv2-cl-wt::after { transform: scaleX(1); }
+.pv2-cl-w.ins .pv2-cl-wt::before { opacity: 1; }
+.pv2-cl-w.miss .pv2-cl-wt { text-decoration-color: var(--text-3); }
+.pv2-cl-w.enter .pv2-cl-wt { animation: pv2-cl-in 220ms var(--ease-glide) both; }
+@keyframes pv2-cl-in { from { opacity: 0; transform: translateY(3px); filter: blur(2px); } to { opacity: 1; transform: none; filter: none; } }
+.pv2-cl-does { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
+.pv2-cl-chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px 0 8px; border-radius: 999px; font-size: 12.5px; color: var(--text-3); background: transparent; box-shadow: inset 0 0 0 1px var(--border-strong); transition: background-color 180ms var(--ease-glide), color 180ms var(--ease-glide), box-shadow 180ms var(--ease-glide); }
+.pv2-cl-chip.on { color: var(--text); background: var(--surface-3); box-shadow: inset 0 0 0 1px transparent; }
+.pv2-cl-ic { position: relative; width: 13px; height: 13px; flex: none; }
+.pv2-cl-ic svg { position: absolute; inset: 0; transition: opacity 180ms var(--ease-glide), transform 220ms var(--ease-glide); }
+.pv2-cl-ic .yes { color: var(--success); opacity: 0; transform: scale(0.6) rotate(-20deg); }
+.pv2-cl-ic .no { opacity: 1; }
+.pv2-cl-chip.on .pv2-cl-ic .yes { opacity: 1; transform: none; }
+.pv2-cl-chip.on .pv2-cl-ic .no { opacity: 0; transform: scale(0.6); }
+.pv2-cl-foot { margin-top: 14px; }
+.pv2-cl-skip { display: inline-flex; align-items: center; gap: 10px; color: var(--text-3); }
+.pv2-cl-skip-box { width: 150px; }
+.pv2-cl-skip-box .listbox-btn { height: 30px; min-width: 0; padding: 0 10px 0 12px; font-size: 13px; color: var(--text-2); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+  .pv2-cl-thumb span, .pv2-cl-wt::after { transition: none; }
+  .pv2-cl-slider:hover .pv2-cl-thumb span, .pv2-cl-slider.dragging .pv2-cl-thumb span { transform: none; }
+  .pv2-cl-w.enter .pv2-cl-wt { animation: fade-in 160ms linear both; }
+  .pv2-cl-ic svg { transition: opacity 160ms linear; transform: none !important; }
+}
+.pv2-pauses { display: flex; flex-direction: column; gap: 6px; padding-top: 12px; }
+.pv2-pause { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; border-radius: var(--radius); background: var(--surface-2); font-size: 12.5px; line-height: 1.45; color: var(--text-2); }
+.pv2-pause svg { flex: none; margin-top: 2px; color: var(--text-3); }
+
+/* Cloudflare: three steps, each with a small sketch of the dashboard page (purple = hint colour). */
+.pv2-steps-head { display: flex; align-items: center; justify-content: space-between; margin: 16px 2px 8px; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.pv2-steps-note { font-weight: 400; font-size: 12.5px; color: var(--text-3); }
+.pv2-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.pv2-step { display: flex; flex-direction: column; padding: 10px 10px 10px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid transparent; transition: background 120ms var(--ease), border-color 120ms var(--ease); }
+.pv2-step:hover { background: var(--surface-3); border-color: var(--hint-edge); }
+.pv2-step:hover .sk-mark { box-shadow: 0 0 0 3px rgb(var(--hint-accent-rgb) / 0.18); }
+.pv2-step-title { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 600; margin-top: 10px; white-space: nowrap; }
+.pv2-step-title .pv2-link { margin: -4px -6px -4px 0; }
+.pv2-sp { flex: 1; }
+.pv2-step-n { width: 18px; height: 18px; border-radius: 50%; flex: none; display: inline-flex; align-items: center; justify-content: center; background: var(--hint-soft); color: var(--hint-accent); font-size: 11px; font-weight: 700; }
+.pv2-step-n.done { background: var(--teal-100); color: var(--success); }
+.sk { height: 80px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; font-size: 10px; line-height: 1.2; flex: none; }
+.sk-bar { height: 15px; display: flex; align-items: center; gap: 3px; padding: 0 7px; border-bottom: 1px solid var(--border); }
+.sk-bar span { width: 4px; height: 4px; border-radius: 50%; background: var(--border-strong); }
+.sk-bar i { font-style: normal; font-size: 8.5px; color: var(--text-3); margin-left: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sk-body { padding: 6px 9px; display: flex; flex-direction: column; gap: 4px; }
+.sk-h { font-size: 10px; font-weight: 600; color: var(--text-2); }
+.sk-in { height: 6px; border-radius: 3px; border: 1px solid var(--border-strong); }
+.sk-row { display: flex; justify-content: space-between; color: var(--text-3); font-size: 9.5px; }
+.sk-mark { white-space: nowrap; overflow: hidden; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px; height: 18px; padding: 0 6px; border-radius: 4px; border: 1.5px solid var(--hint-accent); background: var(--hint-soft); color: var(--text); font-size: 10px; font-weight: 500; transition: box-shadow 140ms var(--ease); }
+.sk-mark svg { color: var(--hint-accent); flex: none; }
+.sk-btn { justify-content: center; background: var(--hint-accent); color: var(--on-hint); font-weight: 600; }
+.sk-mono { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-2); }
+.sk-pill { background: var(--hint-accent); color: var(--on-hint); border-radius: 3px; padding: 1px 5px; font-weight: 600; font-size: 9px; }

@@ -34,13 +34,15 @@ fn settings_path() -> PathBuf {
 /// Load settings from disk (merged with the defaults via serde defaults) and cache them.
 pub fn load() -> Settings {
     let path = settings_path();
-    let settings = match fs::read_to_string(&path) {
+    let mut settings = match fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str::<Settings>(&raw).unwrap_or_else(|e| {
             log::warn!("settings.json is not readable ({e}), falling back to defaults");
             Settings::default()
         }),
         Err(_) => Settings::default(),
     };
+    // The old on/off cleanup switch becomes a level (written with the next save).
+    settings.providers.migrate_polish_level();
 
     if !path.exists() {
         let _ = write_file(&settings);

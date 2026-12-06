@@ -15,8 +15,8 @@ export const PROVIDER_NAMES: Record<string, string> = {
   groq: "Groq",
   openrouter: "OpenRouter",
   custom: "Custom server",
-  cloudflare: "Cloudflare Worker",
-  local: "Local (on demand)",
+  cloudflare: "Cloudflare",
+  local: "Local",
 };
 
 export const providerName = (id: string) => PROVIDER_NAMES[id] ?? id;
@@ -69,13 +69,16 @@ export function polishSections(p: Providers): ChainSection<PolishProvider>[] {
 
 const set = (v: string | undefined) => !!v?.trim();
 
+/** Cloudflare has a token plus an account ID (direct) or the legacy Worker url. */
+export const cloudflareReady = (p: Providers) => set(p.cloudflareApiKey) && (set(p.cloudflareAccountId) || set(p.cloudflareBaseUrl));
+
 /** True when this cleanup provider has everything it needs to answer. */
 export function polishReady(p: Providers, id: string): boolean {
   switch (id) {
     case "custom": return set(p.customPolishBaseUrl) && set(p.customPolishModel);
     case "groq": return set(p.groqApiKey) && set(p.groqPolishModel);
     case "openrouter": return set(p.openrouterApiKey) && set(p.polishModel);
-    case "cloudflare": return set(p.cloudflareBaseUrl) && set(p.cloudflareApiKey) && set(p.cloudflarePolishModel);
+    case "cloudflare": return cloudflareReady(p) && set(p.cloudflarePolishModel);
     default: return false;
   }
 }
